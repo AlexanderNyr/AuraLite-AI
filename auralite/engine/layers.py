@@ -541,8 +541,9 @@ class Attention(nn.Module):
     def _proj(self, name: str, x: torch.Tensor) -> torch.Tensor:
         """The projection `name` of `x`, plus its LoRA adapter's delta if it has one."""
         proj = getattr(self, name)
-        if hasattr(proj, "weight") and x.dtype != proj.weight.dtype and not torch.is_autocast_enabled():
-            x = x.to(proj.weight.dtype)
+        weight = getattr(proj, "weight", None)
+        if isinstance(weight, torch.Tensor) and x.dtype != weight.dtype and not torch.is_autocast_enabled():
+            x = x.to(weight.dtype)
         out = proj(x)
         lora = self.lora
         if lora is not None and name in lora:
@@ -1011,8 +1012,9 @@ class PositionWiseFeedForward(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         from auralite.kernels.swiglu import apply_swiglu
-        if hasattr(self.gate_up_proj, "weight") and x.dtype != self.gate_up_proj.weight.dtype and not torch.is_autocast_enabled():
-            x = x.to(self.gate_up_proj.weight.dtype)
+        weight = getattr(self.gate_up_proj, "weight", None)
+        if isinstance(weight, torch.Tensor) and x.dtype != weight.dtype and not torch.is_autocast_enabled():
+            x = x.to(weight.dtype)
         gate_up = self.gate_up_proj(x)
         activated = apply_swiglu(gate_up)
         return self.down_proj(activated)
@@ -1041,8 +1043,9 @@ class GroupedQueryAttention(nn.Module):
 
     def forward(self, q_in: torch.Tensor, k_in=None, v_in=None, mask=None, apply_rope: bool = True, cos=None, sin=None):
         batch_size, seq_len, _ = q_in.shape
-        if hasattr(self.W_qkv, "weight") and q_in.dtype != self.W_qkv.weight.dtype and not torch.is_autocast_enabled():
-            q_in = q_in.to(self.W_qkv.weight.dtype)
+        weight = getattr(self.W_qkv, "weight", None)
+        if isinstance(weight, torch.Tensor) and q_in.dtype != weight.dtype and not torch.is_autocast_enabled():
+            q_in = q_in.to(weight.dtype)
         qkv = self.W_qkv(q_in)
         q, k, v = torch.split(qkv, [self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
 
