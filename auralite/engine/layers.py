@@ -587,8 +587,9 @@ class Attention(nn.Module):
         B, T, _ = x.shape
 
         if self.fused_qkv and self.W_qkv is not None and self.lora is None:
-            if x.dtype != self.W_qkv.weight.dtype and not torch.is_autocast_enabled():
-                x = x.to(self.W_qkv.weight.dtype)
+            weight = getattr(self.W_qkv, "weight", None)
+            if isinstance(weight, torch.Tensor) and x.dtype != weight.dtype and not torch.is_autocast_enabled():
+                x = x.to(weight.dtype)
             qkv = self.W_qkv(x)
             q, k, v = torch.split(qkv, [self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
             q = q.view(B, T, self.n_heads,    self.head_dim)
@@ -756,8 +757,9 @@ class FeedForward(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.fused and self.gate_up_proj is not None and self.lora is None:
             from auralite.kernels.swiglu import apply_swiglu
-            if x.dtype != self.gate_up_proj.weight.dtype and not torch.is_autocast_enabled():
-                x = x.to(self.gate_up_proj.weight.dtype)
+            weight = getattr(self.gate_up_proj, "weight", None)
+            if isinstance(weight, torch.Tensor) and x.dtype != weight.dtype and not torch.is_autocast_enabled():
+                x = x.to(weight.dtype)
             return self.down(apply_swiglu(self.gate_up_proj(x)))
         if self.lora is None:
             return self.down(F.silu(self.gate(x)) * self.up(x))

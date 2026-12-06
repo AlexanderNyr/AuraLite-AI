@@ -10,6 +10,7 @@ from .tabs.start import StartTabMixin
 from .tabs.training import TrainTabMixin
 from .tabs.finetune import FineTuneTabMixin
 from .tabs.image import ImageTabMixin
+from .tabs.audio import AudioTabMixin
 from .tabs.generation import GenerationTabMixin
 from .tabs.model import ModelTabMixin
 from .tabs.quantization import QuantizationTabMixin
@@ -57,15 +58,15 @@ def _tab_padding_for(excess: int, tabs: int, padding: int = 14, least: int = 4) 
     return max(least, padding - -(-excess // (2 * tabs)))
 
 
-class AIApp(StartTabMixin, TrainTabMixin, FineTuneTabMixin, ImageTabMixin, GenerationTabMixin,
-            ModelTabMixin, QuantizationTabMixin, EvaluationTabMixin, ExportTabMixin,
+class AIApp(StartTabMixin, TrainTabMixin, FineTuneTabMixin, ImageTabMixin, AudioTabMixin,
+            GenerationTabMixin, ModelTabMixin, QuantizationTabMixin, EvaluationTabMixin, ExportTabMixin,
             LibraryTabMixin, ConsoleTabMixin, ChatTabMixin, ResultViewMixin, MenuMixin,
             WizardMixin):
     """AuraLite desktop app: tabs live in `gui/tabs/*`, shared state here."""
 
     #: Notebook tab names, in build order — used for titles and for the
     #: session snapshot (`gui/session.py` stores the active tab by name).
-    _TAB_NAMES = ("start", "train", "finetune", "image", "gen", "chat", "model", "quant",
+    _TAB_NAMES = ("start", "train", "finetune", "image", "audio", "gen", "chat", "model", "quant",
                   "eval", "export", "library", "console")  # 2.26: Start, Fine-tune; 2.27: Library
     #: 2.28: the room on each side of a tab title (closer on a screen too narrow for the row)
     _tab_padding = 14
@@ -125,6 +126,16 @@ class AIApp(StartTabMixin, TrainTabMixin, FineTuneTabMixin, ImageTabMixin, Gener
         self.image_val_history: list[float] = []
         self._img_progress_ui_last_ts: float = 0.0
         self._last_generated_images: list = []
+
+        # ---- Audio (from-scratch text-to-speech) state ----
+        self.audio_engine = gui_common.AudioTTSEngine() if gui_common.HAS_AUDIO else None
+        self.audio_dir = None
+        self.audio_is_trained = False
+        self.audio_stop_event = threading.Event()
+        self.audio_loss_history: list[float] = []
+        self.audio_val_history: list[float] = []
+        self._aud_progress_ui_last_ts: float = 0.0
+        self._last_audio_wav = ""
 
         # ETA tracking
         self.train_start_time: float | None = None
@@ -191,6 +202,7 @@ class AIApp(StartTabMixin, TrainTabMixin, FineTuneTabMixin, ImageTabMixin, Gener
         self._build_training_tab()
         self._build_finetune_tab()              # 2.26
         self._build_image_tab()
+        self._build_audio_tab()
         self._build_generation_tab()
         self._build_chat_tab()
         self._build_model_tab()

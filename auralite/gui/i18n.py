@@ -31,6 +31,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "tab.train": " Train ",
         "tab.finetune": " Fine-tune ",       # 2.26
         "tab.image": " Image ",
+        "tab.audio": " Audio ",
         "tab.gen": " Generate ",
         "tab.chat": " Chat ",
         "tab.model": " Model ",

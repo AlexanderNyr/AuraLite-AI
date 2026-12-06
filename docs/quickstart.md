@@ -194,6 +194,18 @@ same budget in our tests; a GAN samples an image with one network call. The
 GUI's *Image* tab has the same three types. Details and measurements:
 [image.md](image.md) § 10–14.
 
+### Your own TTS voice
+
+```bash
+auralite audio-train --audio clips/ --preset tiny --model voice.pt
+auralite audio-generate --model voice.pt --text "Hello world." --out hello.wav
+auralite audio-eval --model voice.pt --audio clips/           # mel L1 and length error
+```
+
+A folder of WAV files with a `metadata.csv` (`name|text`) or a `.txt` next to each clip.
+*Tiny* (16 kHz, 2 layers) trains on CPU in a few minutes. The GUI's *Audio* tab has the
+same controls. Details: [audio.md](audio.md).
+
 ## 3. Generate
 
 ```bash

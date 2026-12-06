@@ -281,6 +281,25 @@ generating, saving and opening a generator still work. An image run is a job lik
 training: other tabs wait while it runs, and closing the Studio, or opening another
 generator, asks first when the trained one is not saved.
 
+## The Audio tab (2.28.3)
+
+The classic interface's Audio tab: a text-to-speech voice of your own, trained from
+scratch on a folder of WAV clips with transcripts — no pretrained weights, and small
+presets train on a CPU
+([docs/audio.md](audio.md) has the engine and how it works).
+
+- **Preset** (*Tiny*, *Small*) fills the form; every field can be overridden.
+  *Tiny* (16 kHz, d_model 96, 2 layers) finishes in a few minutes on CPU.
+- **Train**: *Choose the clips folder…* counts the WAV files that have a transcript
+  (`metadata.csv` / `metadata.txt` with `name|text` lines, or a `.txt` next to each
+  clip). *Start training* runs the decoding and training stages on the progress bar and
+  draws the loss on a live chart. *Stop* keeps the weights trained so far.
+- **Speak**: type a sentence, adjust the speed and Griffin-Lim iterations, press *Speak*.
+  *▶ Play* plays the result; *Save clip…* writes it as a WAV file.
+- **Model**: *Save model…* and *Open model…* handle `.pt` and `.safetensors`
+  checkpoints. *📏 Measure quality* reports mel L1 loss and length error on the
+  training folder.
+
 ## The chat's agent mode and insights (2.26)
 
 The classic Chat tab's two extras, below the chat (drag the bar between them):

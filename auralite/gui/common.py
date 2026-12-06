@@ -82,6 +82,14 @@ except Exception:
     GAN_LOSSES = ("rpgan", "hinge", "nonsaturating")
     GAN_AUGMENTS = ("ada", "diffaug", "off")
     FLOW_TIME_SAMPLING = ("logit_normal", "uniform")
+# Audio (from-scratch text-to-speech) - needs only torch.
+try:
+    from auralite.audio_engine import AUDIO_PRESETS, AudioTTSEngine
+    HAS_AUDIO = True
+except Exception:
+    HAS_AUDIO = False
+    AudioTTSEngine = None
+    AUDIO_PRESETS = {}
 import threading
 import multiprocessing
 import os

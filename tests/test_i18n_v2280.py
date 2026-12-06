@@ -557,7 +557,7 @@ def test_the_classic_interface_speaks_russian(tmp_path, monkeypatch, table):
         assert app.language == "ru"
         titles = [call.kwargs.get("text") for call in app.notebook.add.call_args_list]
         assert titles == [tr(f"tab.{name}") for name in app._tab_names]
-        assert "\u041e\u0431\u0443\u0447\u0435\u043d\u0438\u0435" in titles[1] and "\u0411\u0438\u0431\u043b\u0438\u043e\u0442\u0435\u043a\u0430" in titles[10]
+        assert "\u041e\u0431\u0443\u0447\u0435\u043d\u0438\u0435" in titles[1] and "\u0411\u0438\u0431\u043b\u0438\u043e\u0442\u0435\u043a\u0430" in titles[app._tab_names.index("library")]
         assert app.language_var.get() == RUSSIAN
         mb.showwarning.reset_mock()
         app.engine.model = None
@@ -621,7 +621,7 @@ def test_a_narrow_screen_brings_the_classic_tab_titles_closer(tmp_path, monkeypa
     with _classic(tmp_path, monkeypatch, GuiConfig()) as app:
         style = MagicMock()
         monkeypatch.setattr(gui_app.ttk, "Style", lambda *args, **kwargs: style)
-        widths = iter([1408, 1168])                    # the Russian row, then closer
+        widths = iter([1176 + 20 * len(app._TAB_NAMES), 1168])                    # the Russian row, then closer
         app.notebook.winfo_reqwidth = lambda: next(widths)
         app.root.winfo_screenwidth = lambda: 1280
         app.root.geometry = MagicMock()

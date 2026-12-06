@@ -35,7 +35,7 @@ TINY = {"tokenizer": "char", "d_model": 32, "d_ff": 64, "n_heads": 4, "n_kv_head
         "n_layers": 2, "seq_length": 16, "batch_size": 8, "lr": 2e-2, "epochs": 1,
         "val_split": 0.0, "seed": 0, "optimizer": "adamw", "amp_dtype": "none",
         "progress_every_seconds": 100.0}
-TABS = ("start", "train", "finetune", "image", "gen", "chat", "model", "quant", "eval",
+TABS = ("start", "train", "finetune", "image", "audio", "gen", "chat", "model", "quant", "eval",
         "export", "library", "console")                         # 2.27: the Library
 
 
@@ -105,7 +105,7 @@ def test_the_tabs_and_the_session_keeps_the_one_shown(app):
     from auralite.gui import session as gui_session
     assert tuple(app._tab_names) == TABS == tuple(app._TAB_NAMES)
     titles = [c.kwargs["text"].strip() for c in app.notebook.add.call_args_list]
-    assert titles == ["Start", "Train", "Fine-tune", "Image", "Generate", "Chat", "Model",
+    assert titles == ["Start", "Train", "Fine-tune", "Image", "Audio", "Generate", "Chat", "Model",
                       "Quant", "Eval", "Export", "Library", "Console"]
     assert app._active_tab_name == "start"
     app.notebook.index.return_value = 2

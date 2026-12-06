@@ -20,6 +20,7 @@ from ..library import remember_model
 from ..logs import install_excepthooks, log_dir, setup_logging
 from ..settings import StudioSettings, load_settings, save_settings
 from .common import Job, ScrollPage, ask_open, ask_save, confirm, inform, show_error
+from .tab_audio import AudioTab
 from .tab_chat import ChatTab
 from .tab_evaluate import EvaluateTab
 from .tab_export import ExportTab
@@ -40,7 +41,7 @@ log = logging.getLogger("auralite.studio")
 GUIDE_URL = "https://github.com/AlexanderNyr/AuraLite-AI/blob/main/docs/studio.md"
 TAB_TITLES = (("start", N_("Start")), ("train", N_("Train")), ("finetune", N_("Fine-tune")),
               ("chat", N_("Chat")), ("generate", N_("Generate")), ("images", N_("Images")),
-              ("model", N_("Model")), ("quantize", N_("Quantize")), ("evaluate", N_("Evaluate")),
+              ("audio", N_("Audio")), ("model", N_("Model")), ("quantize", N_("Quantize")), ("evaluate", N_("Evaluate")),
               ("export", N_("Export")), ("library", N_("Library")), ("log", N_("Log")))
 
 
@@ -95,6 +96,7 @@ class MainWindow(QMainWindow):
         self.chat_tab = ChatTab(self)
         self.generate_tab = GenerateTab(self)          # 2.24: the classic Generate tab
         self.images_tab = ImagesTab(self)              # 2.26: the classic Image tab
+        self.audio_tab = AudioTab(self)                # text-to-speech from scratch
         self.model_tab = ModelTab(self)                # 2.25: the classic Model, Quant and
         self.quantize_tab = QuantizeTab(self)          # Eval tabs
         self.evaluate_tab = EvaluateTab(self)
@@ -105,6 +107,7 @@ class MainWindow(QMainWindow):
                                           "finetune": self.finetune_tab, "chat": self.chat_tab,
                                           "generate": self.generate_tab,
                                           "images": self.images_tab,
+                                          "audio": self.audio_tab,
                                           "model": self.model_tab,
                                           "quantize": self.quantize_tab,
                                           "evaluate": self.evaluate_tab,

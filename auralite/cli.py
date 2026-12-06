@@ -11,6 +11,9 @@
     auralite image-train    --images DIR [--type gan|flow] [--preset small] [--params p.json] --model img.pt
     auralite image-generate --model img.pt [-n 16] [--steps 20] [--out grid.png]
     auralite image-eval     --model img.pt --images DIR [-n 256]
+    auralite audio-train    --audio DIR [--preset tiny] [--params p.json] --model tts.pt
+    auralite audio-generate --model tts.pt --text "Hello" [--out speech.wav] [--speed 1.0]
+    auralite audio-eval     --model tts.pt --audio DIR [--max-clips 64]
     auralite tokenizer train   --text corpus.txt --vocab-size 4096 --out tok.json
     auralite tokenizer info    tok.json [--text sample.txt]
     auralite tokenizer encode  tok.json "some text"
@@ -1565,6 +1568,137 @@ def cmd_image_eval(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audio_train_params(args: argparse.Namespace) -> tuple[dict, str | None]:
+    """Merge --preset, --params and the flag overrides; validate strictly."""
+    import difflib
+
+    from auralite.audio_engine import AUDIO_PRESETS, AudioTTSEngine, validate_audio_params
+    params: dict = {}
+    if args.preset:
+        wanted = args.preset.strip().lower()
+        if wanted not in AUDIO_PRESETS:
+            return {}, f"unknown --preset {args.preset!r} (choose: {', '.join(AUDIO_PRESETS)})"
+        params.update(AUDIO_PRESETS[wanted])
+    if args.params:
+        try:
+            params.update(_read_params(args.params))
+        except ValueError as err:
+            return {}, str(err)
+    for key in ("epochs", "batch_size", "seed", "val_split", "sample_rate"):
+        value = getattr(args, key, None)
+        if value is not None:
+            params[key] = value
+    known = set(AudioTTSEngine.DEFAULTS) | {"continue_training"}
+    unknown = sorted(k for k in params if k not in known)
+    if unknown:
+        hints = []
+        for key in unknown:
+            close = difflib.get_close_matches(key, sorted(known), n=1)
+            hints.append(f"{key!r}" + (f" (did you mean {close[0]!r}?)" if close else ""))
+        return {}, "unknown audio training parameter(s): " + ", ".join(hints)
+    errors = validate_audio_params({**AudioTTSEngine.DEFAULTS, **params})
+    if errors:
+        return {}, "invalid audio training parameters: " + "; ".join(errors)
+    return params, None
+
+
+def cmd_audio_train(args: argparse.Namespace) -> int:
+    """Train a from-scratch text-to-speech model on a folder of WAV clips with transcripts."""
+    if not os.path.isdir(args.audio):
+        print(f"error: audio folder not found: {args.audio}", file=sys.stderr)
+        return 2
+    params, error = _audio_train_params(args)
+    if error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    from auralite.audio_engine import AudioTTSEngine, scan_audio_folder
+    if not scan_audio_folder(args.audio):
+        print(f"error: no WAV clips with transcripts under {args.audio}", file=sys.stderr)
+        return 2
+    engine = AudioTTSEngine()
+    if args.resume:
+        engine.load_model(args.resume)
+        params["continue_training"] = True
+    stop_event = threading.Event()
+    previous = _stop_on_sigint(stop_event, "stopping after this batch; the weights trained "
+                                           "so far are saved")
+    t0 = time.perf_counter()
+    try:
+        engine.train(args.audio, params,
+                     progress_callback=None if getattr(args, "quiet", False)
+                     else _ProgressPrinter(), stop_event=stop_event)
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGINT, previous)
+    summary = engine.last_train_summary
+    if summary.get("stopped_during"):
+        print("stopped while decoding the clips; nothing saved")
+        return 130
+    engine.save_model(args.model)
+    line = (f"saved: {args.model} | {summary.get('epochs_run')} epochs in "
+            f"{time.perf_counter() - t0:.1f}s | {summary.get('clips')} clips | "
+            f"params {engine.count_parameters():,}")
+    if summary.get("final_loss") is not None:
+        line += f" | loss {summary['final_loss']:.4f}"
+    if summary.get("best_score") is not None:
+        line += f" | best {summary['best_score']:.4f}"
+    print(line)
+    if args.sample:
+        engine.generate(args.sample_text, args.sample)
+        print(f"sample: {args.sample}")
+    return 0
+
+
+def cmd_audio_generate(args: argparse.Namespace) -> int:
+    """Speak a text with a trained text-to-speech checkpoint and write a WAV file."""
+    from auralite.audio_engine import AudioTTSEngine
+    if not os.path.exists(args.model):
+        print(f"error: checkpoint not found: {args.model}", file=sys.stderr)
+        return 2
+    engine = AudioTTSEngine()
+    engine.load_model(args.model)
+    t0 = time.perf_counter()
+    try:
+        wav = engine.generate(args.text, args.out, speed=args.speed,
+                              iterations=args.iterations)
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    rate = int(engine.config["sample_rate"])
+    print(f"saved: {args.out} ({wav.numel() / rate:.2f}s of audio at {rate} Hz, "
+          f"{time.perf_counter() - t0:.2f}s)")
+    return 0
+
+
+def cmd_audio_eval(args: argparse.Namespace) -> int:
+    """Mel L1 loss and length error of a text-to-speech checkpoint on a folder of clips."""
+    from auralite.audio_engine import AudioTTSEngine, scan_audio_folder
+    if not os.path.exists(args.model):
+        print(f"error: checkpoint not found: {args.model}", file=sys.stderr)
+        return 2
+    if not os.path.isdir(args.audio) or not scan_audio_folder(args.audio):
+        print(f"error: no WAV clips with transcripts under {args.audio}", file=sys.stderr)
+        return 2
+    engine = AudioTTSEngine()
+    engine.load_model(args.model)
+    try:
+        result = engine.evaluate(args.audio, max_clips=args.max_clips)
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"model": args.model, **result}))
+        return 0
+    print(f"model: {args.model} ({engine.count_parameters():,} params)")
+    print(f"mel L1: {result['mel_l1']:.4f}  (lower is better)")
+    print(f"length error: {result['length_error'] * 100:.1f}%  "
+          f"({int(result['clips'])} clips)")
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     try:
         import uvicorn
@@ -2377,6 +2511,53 @@ def build_parser() -> argparse.ArgumentParser:
     _add_image_sampling_flags(p)
     p.add_argument("--json", action="store_true", help="print the result as one JSON line")
     p.set_defaults(func=cmd_image_eval)
+
+    p = sub.add_parser("audio-train", help="train a from-scratch text-to-speech model on a "
+                                           "folder of WAV clips with transcripts")
+    _add_common_flags(p, suppress_defaults=True)
+    p.add_argument("--audio", required=True,
+                   help="folder of WAV clips (recursive) with metadata.csv (name|text) or a "
+                        ".txt next to each clip")
+    p.add_argument("--preset", help="tiny | small")
+    p.add_argument("--params", metavar="FILE",
+                   help="JSON file with audio training params (keys of "
+                        "AudioTTSEngine.DEFAULTS), or the JSON itself")
+    p.add_argument("--model", default="audio_model.pt",
+                   help="output checkpoint (.pt or .safetensors)")
+    p.add_argument("--epochs", type=int)
+    p.add_argument("--batch-size", dest="batch_size", type=int)
+    p.add_argument("--sample-rate", dest="sample_rate", type=int)
+    p.add_argument("--seed", type=int)
+    p.add_argument("--val-split", dest="val_split", type=float, default=0.05,
+                   help="held-out fraction for the validation loss (default 0.05; 0 = off)")
+    p.add_argument("--resume", metavar="CKPT",
+                   help="continue training this checkpoint (its architecture is kept)")
+    p.add_argument("--sample", metavar="WAV",
+                   help="also speak --sample-text into this WAV file after training")
+    p.add_argument("--sample-text", dest="sample_text", default="Hello world.",
+                   help="text of --sample (default 'Hello world.')")
+    p.set_defaults(func=cmd_audio_train)
+
+    p = sub.add_parser("audio-generate", help="speak a text with a text-to-speech checkpoint")
+    _add_common_flags(p, suppress_defaults=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--text", required=True, help="the text to speak")
+    p.add_argument("--out", default="speech.wav", help="WAV file (default speech.wav)")
+    p.add_argument("--speed", type=float, default=1.0,
+                   help="speech rate (default 1.0; above 1 is faster)")
+    p.add_argument("--iterations", type=int, default=None,
+                   help="Griffin-Lim iterations (default: the model's)")
+    p.set_defaults(func=cmd_audio_generate)
+
+    p = sub.add_parser("audio-eval", help="measure a text-to-speech model: mel L1 loss and "
+                                          "length error on a folder of clips")
+    _add_common_flags(p, suppress_defaults=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--audio", required=True, help="folder of WAV clips with transcripts")
+    p.add_argument("--max-clips", dest="max_clips", type=int, default=64,
+                   help="clips to measure (default 64)")
+    p.add_argument("--json", action="store_true", help="print the result as one JSON line")
+    p.set_defaults(func=cmd_audio_eval)
 
     # 2.19: what this computer can train, and the desktop app
     p = sub.add_parser("doctor", help="check this computer and recommend a model and settings "

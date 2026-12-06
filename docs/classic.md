@@ -25,6 +25,7 @@ comes with AuraLite installed with Python.
 | **Train** | a new model from your texts: the shape, the tokenizer, every training setting, dialogs and preference pairs, prepared datasets, several computers, settings files (2.27: the Studio's); a live chart of the loss; every run recorded in the library (2.27): [below](#the-library-the-wizard-and-recorded-runs-227) |
 | **Fine-tune** (2.26) | a ready model learns from your dialogs, preference pairs or texts: the catalog, a Hugging Face model or a file, QLoRA / LoRA / every weight, the estimate; recorded in the library and continued: [below](#the-start-and-fine-tune-tabs-226) |
 | **Image** | an image generator of your own, trained on a folder of images (diffusion, flow matching or a GAN): [docs/image.md](image.md) |
+| **Audio** | a text-to-speech voice of your own, trained from scratch on a folder of WAV clips with transcripts: [docs/audio.md](audio.md) |
 | **Generate** | the model writes on from a prompt with every sampling setting |
 | **Chat** | talk to the model in memory; the agent mode with tools (2.26: which tools, the steps, the seconds per tool); the last reply's token frequencies and an attention map (2.26: one head or their average, over how many tokens) |
 | **Model** | what the model is; GGUF files with llama.cpp; Hugging Face models with transformers (LoRA, a fine-tune, the Hub) or imported into AuraLite |

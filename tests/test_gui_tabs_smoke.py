@@ -93,11 +93,11 @@ def app(tmp_path, monkeypatch):
 # ----------------------------------------------------------------------
 def test_all_twelve_tabs_are_built(app):
     # 2.26: Start and Fine-tune, as the Studio has them; 2.27: the Library
-    assert app._tab_names == ["start", "train", "finetune", "image", "gen", "chat", "model",
+    assert app._tab_names == ["start", "train", "finetune", "image", "audio", "gen", "chat", "model",
                               "quant", "eval", "export", "library", "console"]
     for name in app._tab_names:
         assert hasattr(app, f"tab_{name}"), f"tab_{name} missing"
-    assert app.notebook.add.call_count == 12
+    assert app.notebook.add.call_count == 13
     assert app.notebook.pack.called
 
 
