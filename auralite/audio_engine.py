@@ -3,26 +3,46 @@
 The folder holds ``*.wav`` clips and their transcripts: either ``metadata.csv`` /
 ``metadata.txt`` (one ``name|text`` line per clip, as in LJSpeech) or a ``.txt`` file with the
 same name next to each clip. Only the standard library and torch are used (see audio_dsp).
+
+2.29: the engine caches the decoded clips, converts the transcripts with a chosen
+``phone_style`` (accents dropped, compatibility forms folded), speaks a long text in pieces
+the model has seen, weighs the two terms of its loss separately, can put a share of the
+batches into a synthetic room, measures the audio itself (not only the mel spectrogram) and
+keeps the vocabulary its checkpoint carries. Old checkpoints load as before - every change
+is additive, and every new setting defaults to the 2.28 behaviour.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
 import random
+import re
 import time
+import unicodedata
 from typing import Any, Callable, Optional, Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from auralite.audio_dsp import AUDIO_EXTENSIONS, log_mel, mel_to_wav, read_wav, write_wav
+from auralite.audio_dsp import (AUDIO_EXTENSIONS, audio_quality, log_mel, mel_to_wav, read_wav,
+                                write_wav)
+from auralite.engine.layers import sinusoid
 
-__all__ = ["AUDIO_PRESETS", "CHECKPOINT_FORMAT", "SAMPLE_RATES", "scan_audio_folder",
-           "validate_audio_params"]
+__all__ = ["AUDIO_PRESETS", "CHECKPOINT_FORMAT", "SAMPLE_RATES", "normalize_text",
+           "scan_audio_folder", "split_text", "validate_audio_params"]
 
+#: 2.28 created the format; 2.29 adds ``checkpoint_version`` (the vocabulary's text form and
+#: the training history travel with it) - a v1 file still loads, unchanged.
 CHECKPOINT_FORMAT = "auralite-audio-tts-v1"
+CHECKPOINT_VERSION = 2
 SAMPLE_RATES = (8000, 16000, 22050, 24000, 44100)
+#: 2.29: the choices of ``phone_style`` - which characters of the transcripts become one
+#: token, so that "Aerger" and "aerger" (`lower`), an accented vowel and its base
+#: (`strip_accent`) or a full-width letter and its ASCII form (`fold`) train as one sound.
+PHONE_STYLES = ("lower", "strip_accent", "fold", "lower_strip_accent", "lower_fold")
 
 
 # ======================================================================
@@ -60,6 +80,8 @@ def validate_audio_params(params: dict) -> list[str]:
     _int("batch_size", 1, 1024)
     _int("early_stopping_patience", 0)
     _int("griffin_iters", 1, 500)
+    _int("cache_max_clips", 0)                     # 2.29: 0 = no cache
+    _int("max_phones", 0)                          # 2.29: 0 = the vocabulary has no limit
     n_fft, hop = params.get("n_fft", 1024), params.get("hop", 256)
     if isinstance(n_fft, int) and isinstance(hop, int) and hop > n_fft:
         errors.append("hop must not exceed n_fft")
@@ -78,6 +100,20 @@ def validate_audio_params(params: dict) -> list[str]:
         errors.append("grad_clip must be >= 0 (0 = off)")
     if _number("max_seconds", 12.0) <= 0:
         errors.append("max_seconds must be > 0")
+    # 2.29
+    if params.get("phone_style", "lower") not in PHONE_STYLES:
+        errors.append(f"phone_style must be one of {PHONE_STYLES}, got "
+                      f"{params.get('phone_style')!r}")
+    if not (0.0 < _number("mel_weight", 1.0) <= 1000.0):
+        errors.append("mel_weight must be in (0, 1000]")
+    if not (0.0 <= _number("len_weight", 0.1) <= 100.0):
+        errors.append("len_weight must be in [0, 100]")
+    if _number("max_parse_seconds", 45.0) <= 0:
+        errors.append("max_parse_seconds must be > 0")
+    if _number("rt60_seconds", 0.0) < 0:
+        errors.append("rt60_seconds must be >= 0 (0 = no augmentation)")
+    if not (0.0 <= _number("augment_prob", 0.0) <= 1.0):
+        errors.append("augment_prob must be in [0, 1]")
     return errors
 
 
@@ -128,6 +164,9 @@ DEFAULT_PARAMS: dict[str, Any] = dict(
     epochs=50, batch_size=8, lr=5e-4, weight_decay=0.0, grad_clip=1.0,
     use_ema=True, ema_decay=0.999, val_split=0.0, early_stopping_patience=0,
     restore_best_weights=True, seed=0, griffin_iters=48, progress_every_seconds=0.5,
+    # 2.29: the conversion, the loss' two parts, the cache and augmentation
+    phone_style="lower", mel_weight=1.0, len_weight=0.1, cache_max_clips=0, max_phones=0,
+    augment_prob=0.0, rt60_seconds=0.0, max_parse_seconds=45.0,
 )
 
 AUDIO_PRESETS: dict[str, dict[str, Any]] = {
@@ -147,65 +186,262 @@ _SPECIALS = 4
 MEL_SHIFT, MEL_SCALE = 5.0, 3.0
 
 
-def normalize_text(text: str) -> str:
-    """Lower case with single spaces: the form the character vocabulary works on."""
-    return " ".join(str(text).lower().split())
+def normalize_text(text: str, style: str = "lower") -> str:
+    """The form the character vocabulary works on: `style` (:data:`PHONE_STYLES`).
+
+    Up to 2.28 this was lower-casing alone, which is right for a language whose letters map
+    to sounds one to one and wrong for most others: ``"Aerger"`` and ``"aerger"`` were two
+    characters, so a capitalised word was spoken as UNK, and a voice trained on accented
+    text learnt ``é`` and ``e`` as two different sounds. The styles compose:
+
+    * ``lower`` - lower case (the historical behaviour, still the default);
+    * ``strip_accent`` - Unicode decomposition drops every combining mark: ``é`` -> ``e``,
+      ``ñ`` -> ``n``, and a voiced kana ``が`` becomes its base ``か`` (for Japanese that
+      merges two sounds, so a kana voice wants ``lower`` - the styles are a choice);
+    * ``fold`` - the NFKC compatibility form: full-width Latin and digits become ASCII,
+      ``㈱`` becomes ``(株)``; a language written in compatibility characters trains on
+      the characters it actually uses;
+    * ``lower_strip_accent`` / ``lower_fold`` - lower case and one of the two.
+
+    Whitespace runs collapse to one space in every style.
+    """
+    if style not in PHONE_STYLES:
+        raise ValueError(f"unknown phone_style {style!r} (choose from {', '.join(PHONE_STYLES)})")
+    text = str(text)
+    if style.startswith("lower"):
+        text = text.lower()
+    if style.endswith("strip_accent"):
+        text = "".join(c for c in unicodedata.normalize("NFD", text)
+                       if not unicodedata.combining(c))
+    if style.endswith("fold"):
+        text = unicodedata.normalize("NFKC", text)
+    return " ".join(text.split())
+
+
+#: 2.29: where :func:`split_text` prefers to end a piece - a sentence end, then a clause.
+_SENTENCE_MARKS = ".!?\u2026"
+_CLAUSE_MARKS = ",;:-\u2013\u2014"
+
+
+def split_text(text: str, max_seconds: float, chars_per_second: float = 14.0) -> list[str]:
+    """`text` as pieces short enough to be spoken in `max_seconds` each.
+
+    The decoder predicts one length for the whole text it is given and the engine cuts a clip
+    at ``max_seconds`` in training, so a paragraph pasted into *Speak* used to grow into one
+    utterance the model never saw. Pieces end at a sentence mark (then a clause mark) and
+    break ``chars_per_second`` - about 12-16 characters a second of speech - so the join of
+    the pieces is the original text with its spaces normalised.
+    """
+    text = " ".join(str(text).split())
+    if not text:
+        return []
+    limit = max(8, int(float(max_seconds) * float(chars_per_second)))
+    if len(text) <= limit:
+        return [text]
+    pieces: list[str] = []
+    rest = text
+    while len(rest) > limit:
+        window = rest[:limit]
+        cut = -1
+        for marks in _SENTENCE_MARKS, _CLAUSE_MARKS:   # a full stop before a comma
+            cut = max(window.rfind(mark) for mark in marks)
+            if cut >= limit // 3:
+                break
+        if cut < limit // 3:                      # no useful mark: break at a space
+            cut = window.rfind(" ")
+        if cut < limit // 3:                      # one very long word: break it
+            cut = limit - 1
+        pieces.append(rest[:cut + 1].strip())
+        rest = rest[cut + 1:].lstrip()
+    if rest:
+        pieces.append(rest)
+    return [p for p in pieces if p]
 
 
 class CharVocab:
-    """Characters of the transcripts as ids; 0-3 are PAD, BOS, EOS and UNK."""
+    """Characters of the transcripts as ids; 0-3 are PAD, BOS, EOS and UNK.
 
-    def __init__(self, chars: Optional[Sequence[str]] = None):
+    2.29: built through :func:`normalize_text` with a `style`, and able to say which
+    characters of a text it does not know (``unknown``) - the question a conversion raises
+    before a run, when the answer can still change the training.
+    """
+
+    def __init__(self, chars: Optional[Sequence[str]] = None, style: str = "lower"):
         self.chars = list(chars or [])
+        self.style = style if style in PHONE_STYLES else "lower"
         self.index = {c: i + _SPECIALS for i, c in enumerate(self.chars)}
 
     @classmethod
-    def build(cls, texts: Sequence[str], max_size: int = 512) -> "CharVocab":
+    def build(cls, texts: Sequence[str], max_size: int = 512, style: str = "lower") -> "CharVocab":
         counts: dict[str, int] = {}
         for text in texts:
-            for ch in normalize_text(text):
+            for ch in normalize_text(text, style):
                 counts[ch] = counts.get(ch, 0) + 1
-        common = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:max_size]
-        return cls(sorted(ch for ch, _ in common))
+        if max_size > 0:
+            common = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:max_size]
+            counts = dict(common)
+        return cls(sorted(counts), style)
 
     def __len__(self) -> int:
         return len(self.chars) + _SPECIALS
 
     def encode(self, text: str) -> torch.Tensor:
-        ids = [BOS] + [self.index.get(ch, UNK) for ch in normalize_text(text)] + [EOS]
+        ids = [BOS] + [self.index.get(ch, UNK) for ch in normalize_text(text, self.style)] + [EOS]
         return torch.tensor(ids, dtype=torch.long)
+
+    def unknown(self, text: str) -> dict[str, int]:
+        """The characters of `text` this vocabulary lacks and how often each occurs."""
+        found: dict[str, int] = {}
+        for ch in normalize_text(text, self.style):
+            if ch not in self.index:
+                found[ch] = found.get(ch, 0) + 1
+        return dict(sorted(found.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    def to_dict(self) -> dict[str, Any]:
+        """The vocabulary as checkpoint text (2.29: the style travels with the characters)."""
+        return {"chars": list(self.chars), "style": self.style}
+
+    @classmethod
+    def from_checkpoint(cls, chars: Sequence[str], meta: Optional[dict] = None) -> "CharVocab":
+        """The vocabulary of a checkpoint: a 2.28 one has characters only, and is `lower`.
+
+        2.28 stored the characters already normalised, so re-normalising with ``lower`` leaves
+        them as they were - an old checkpoint speaks exactly what it spoke before.
+        """
+        meta = meta or {}
+        style = meta.get("style") or meta.get("phone_style") or "lower"
+        return cls(chars, style=str(style))
 
 
 # ======================================================================
 #  Dataset: clips as normalised log-mel frames and token ids
 # ======================================================================
+def _item_key(cfg: dict) -> dict[str, Any]:
+    """The settings that change the content of a cached clip (everything else may differ)."""
+    keys = ("sample_rate", "n_fft", "hop", "n_mels", "fmin", "fmax", "max_seconds", "phone_style")
+    return {k: cfg.get(k) for k in keys}
+
+
+def _cache_dir(cfg: dict) -> str:
+    """Where the decoded clips of these settings live (``$AURALITE_HOME/audio_cache``)."""
+    root = os.environ.get("AURALITE_HOME") or os.path.join(os.path.expanduser("~"), ".auralite")
+    digest = hashlib.sha256(json.dumps(_item_key(cfg), sort_keys=True).encode()).hexdigest()[:16]
+    return os.path.join(root, "audio_cache", digest)
+
+
+def _entry_key(path: str, mtime: float, size: int, text: str) -> str:
+    """A clip's identity in the cache: its path, its modification time and size, its text."""
+    raw = f"{os.path.abspath(path)}\0{int(mtime)}\0{int(size)}\0{text}"
+    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def _room_mel(mel: torch.Tensor, rt60: float, hop: int, sample_rate: int) -> torch.Tensor:
+    """`mel` as it would be heard in a room that rings for `rt60` seconds (``(frames, bands)``).
+
+    2.29 (``augment_prob`` / ``rt60_seconds``): a voice trained on studio-dry clips and then
+    played through a laptop speaker is in a room the model never saw. The model predicts a
+    spectrogram, so the room is applied the way it appears in one - every frame smeared into
+    the next with an exponential tail whose length is ``rt60`` - and each band is normalised
+    again, because a room changes the fine structure of a spectrogram, not its scale. The
+    tail is fixed for a given `rt60`, so a seeded run stays reproducible.
+    """
+    frames = max(1, int(float(rt60) * sample_rate / max(1, int(hop))))
+    kernel = torch.exp(-torch.arange(frames).float() / max(1.0, frames / 3.0))
+    kernel = (kernel / kernel.sum()).view(1, 1, -1)
+    signal = mel.T.unsqueeze(0)                     # (1, bands, frames)
+    padded = torch.nn.functional.pad(signal, (frames - 1, 0))
+    out = torch.nn.functional.conv1d(padded, kernel.expand(signal.shape[1], 1, -1),
+                                     groups=signal.shape[1])
+    out = out.squeeze(0).T
+    mean = out.mean(dim=0, keepdim=True)
+    std = out.std(dim=0, keepdim=True).clamp(min=1e-4)
+    return ((out - mean) / std) * mel.std(dim=0, keepdim=True).clamp(min=1e-4) + \
+        mel.mean(dim=0, keepdim=True)
+
+
 class AudioClipDataset:
     """Every readable clip of `pairs` as ``(tokens, mel)``; `mel` is ``(frames, n_mels)``.
 
     A clip that cannot be read, is too short or has no text is skipped; a clip longer than
     ``max_seconds`` is cut. `progress(done, total)` is called while the clips are decoded.
+
+    2.29: with ``cache_max_clips`` > 0 the decoded clips are stored in
+    ``$AURALITE_HOME/audio_cache/<settings hash>`` and a later run with the same settings
+    reads them back instead of decoding the WAVs again - the decoding stage is the slow part
+    of a short run on a big folder, and a fine-tune of the same data usually differs in the
+    optimization only. A file whose modification time, size or text changed is decoded again.
+    The cache is a ``.pt`` of tensors, loaded with ``weights_only=True``.
     """
 
     def __init__(self, pairs: Sequence[tuple[str, str]], vocab: CharVocab, cfg: dict,
                  progress: Optional[Callable[[int, int], None]] = None):
         self.items: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self.cache_hits = 0
         rate = int(cfg["sample_rate"])
         limit = int(float(cfg["max_seconds"]) * rate)
+        cache: dict[str, tuple] = {}
+        cache_folder = ""
+        if int(cfg.get("cache_max_clips") or 0) > 0:
+            cache_folder = _cache_dir(cfg)
+            cache = self._load_cache(cache_folder)
+        fresh: dict[str, tuple] = {}
+        kept: set[str] = set()
         for i, (path, text) in enumerate(pairs):
             if progress is not None:
                 progress(i, len(pairs))
             try:
-                wav, _ = read_wav(path, rate)
-            except Exception:  # an unreadable or unsupported clip is skipped
+                stat = os.stat(path)
+                key = _entry_key(path, stat.st_mtime, stat.st_size, text)
+            except OSError:
                 continue
-            wav = wav[:limit]
-            if wav.numel() < 2 * int(cfg["n_fft"]) or not normalize_text(text):
-                continue
-            mel = log_mel(wav, rate, int(cfg["n_fft"]), int(cfg["hop"]), int(cfg["n_mels"]),
-                          float(cfg["fmin"]), float(cfg["fmax"]))
-            self.items.append((vocab.encode(text), ((mel + MEL_SHIFT) / MEL_SCALE).T.contiguous()))
+            entry = cache.get(key)
+            if entry is not None:
+                tokens, mel = entry
+                fresh[key] = entry
+                kept.add(key)
+                self.cache_hits += 1
+            else:
+                try:
+                    wav, _ = read_wav(path, rate)
+                except Exception:            # an unreadable or unsupported clip is skipped
+                    continue
+                wav = wav[:limit]
+                if wav.numel() < 2 * int(cfg["n_fft"]) or not normalize_text(
+                        text, vocab.style):
+                    continue
+                mel = log_mel(wav, rate, int(cfg["n_fft"]), int(cfg["hop"]), int(cfg["n_mels"]),
+                              float(cfg.get("fmin") or 0.0), float(cfg.get("fmax") or 0.0))
+                tokens = vocab.encode(text)
+                mel = ((mel + MEL_SHIFT) / MEL_SCALE).T.contiguous()
+                fresh[key] = (tokens, mel)
+            self.items.append((tokens, mel))
         if progress is not None:
             progress(len(pairs), len(pairs))
+        if cache_folder and (fresh != cache or not os.path.isfile(self._cache_file(cache_folder))):
+            self._save_cache(cache_folder, fresh)
+
+    @staticmethod
+    def _cache_file(folder: str) -> str:
+        return os.path.join(folder, "clips.pt")
+
+    def _load_cache(self, folder: str) -> dict[str, tuple]:
+        path = self._cache_file(folder)
+        if not os.path.isfile(path):
+            return {}
+        try:
+            data = torch.load(path, map_location="cpu", weights_only=True)
+        except Exception:                    # a cache written by another version, or damaged
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_cache(self, folder: str, entries: dict[str, tuple]) -> None:
+        try:
+            os.makedirs(folder, exist_ok=True)
+            tmp = self._cache_file(folder) + ".tmp"
+            torch.save(entries, tmp)
+            os.replace(tmp, self._cache_file(folder))
+        except OSError:                      # a read-only home is not a reason to fail a run
+            return
 
     def __len__(self) -> int:
         return len(self.items)
@@ -391,19 +627,29 @@ class AudioTTSEngine:
         self.vocab: Optional[CharVocab] = None
         self.config: dict[str, Any] = dict(self.DEFAULTS)
         self.last_train_summary: dict[str, Any] = {}
+        self.mel_weight = float(self.DEFAULTS['mel_weight'])     # 2.29: the loss' weights
+        self.len_weight = float(self.DEFAULTS['len_weight'])
+        self.cache_hits = 0
+        self.history: list[dict[str, Any]] = []
 
     def _build(self, cfg: dict, vocab_size: int) -> AudioTTS:
         return AudioTTS(vocab_size, int(cfg['n_mels']), int(cfg['d_model']),
                         int(cfg['n_layers']), int(cfg['n_heads']), float(cfg['dropout']))
 
     @staticmethod
-    def _loss(model: AudioTTS, batch: dict, device) -> torch.Tensor:
+    def _loss(model: AudioTTS, batch: dict, device,
+              mel_weight: float = 1.0, len_weight: float = 0.1) -> torch.Tensor:
+        """The mel L1 of the predicted frames plus ``len_weight`` times the length error.
+
+        2.29: both weights are settings (``mel_weight``, ``len_weight``); a voice whose
+        length predictor is already close can spend the loss on the frames instead.
+        """
         b = {k: v.to(device) for k, v in batch.items()}
         pred, log_len = model(b['tokens'], b['token_mask'], b['mel_len'], b['mel'].shape[1])
         mask = b['mel_mask'].unsqueeze(-1).float()
         mel_loss = ((pred - b['mel']).abs() * mask).sum() / (mask.sum() * pred.shape[-1] + 1e-6)
         len_loss = (log_len - torch.log(b['mel_len'].float())).abs().mean()
-        return mel_loss + 0.1 * len_loss
+        return float(mel_weight) * mel_loss + float(len_weight) * len_loss
 
     def _eval_loss(self, model: AudioTTS, items: list, batch_size: int) -> float:
         model.eval()
@@ -411,7 +657,8 @@ class AudioTTSEngine:
         with torch.no_grad():
             for i in range(0, len(items), batch_size):
                 chunk = items[i:i + batch_size]
-                total += float(self._loss(model, collate_clips(chunk), self.device)) * len(chunk)
+                total += float(self._loss(model, collate_clips(chunk), self.device,
+                                          self.mel_weight, self.len_weight)) * len(chunk)
                 n += len(chunk)
         return total / max(1, n)
 
@@ -435,7 +682,8 @@ class AudioTTSEngine:
             if not pairs:
                 raise ValueError(f'no WAV clips with transcripts under {folder}')
             vocab = self.vocab if resume and self.vocab is not None else CharVocab.build(
-                [t for _, t in pairs])
+                [t for _, t in pairs], style=str(cfg['phone_style']),
+                max_size=int(cfg['max_phones']) or 512)
 
             def decoded(done: int, total: int) -> None:
                 progress.check('decode')
@@ -451,9 +699,20 @@ class AudioTTSEngine:
             rng.shuffle(items)
             n_val = int(len(items) * float(cfg['val_split']))
             val_items, train_items = items[:n_val], items[n_val:] or items
+            # 2.29: how fast this voice speaks - characters of text per second of audio - so
+            # `describe()` and the CLI can say which text length a model expects
+            audio_seconds = sum(int(mel.shape[0]) for _, mel in items) * float(cfg['hop']) / \
+                float(cfg['sample_rate'])
+            n_chars = sum(max(0, int(tokens.numel()) - 2) for tokens, _ in items)
+            chars_per_second = round(n_chars / audio_seconds, 2) if audio_seconds > 0 else None
             progress.note('build', 'Building the model')
             if not resume:
                 self.model = self._build(cfg, len(vocab))
+            # 2.29: the loss' two weights and the cache counter, used by the loop below
+            self.mel_weight = float(cfg['mel_weight'])
+            self.len_weight = float(cfg['len_weight'])
+            self.cache_hits = getattr(data, 'cache_hits', 0)
+            self.history = []                       # one row per epoch (the summary keeps it)
             self.vocab, self.config = vocab, cfg
             self.model.to(self.device)
             self.ema = None
@@ -467,6 +726,7 @@ class AudioTTSEngine:
                                 weight_decay=float(cfg['weight_decay']))
         bs, epochs = int(cfg['batch_size']), int(cfg['epochs'])
         batches = math.ceil(len(train_items) / bs)
+        augment = float(cfg['augment_prob']) if float(cfg['rt60_seconds']) > 0 else 0.0
         losses: list[float] = []
         best, best_state, bad = float('inf'), None, 0
         stopped = False
@@ -479,7 +739,17 @@ class AudioTTSEngine:
                     stopped = True
                     break
                 batch = collate_clips(train_items[b * bs:(b + 1) * bs])
-                loss = self._loss(self.model, batch, self.device)
+                if augment > 0.0 and rng.random() < augment:
+                    # 2.29: a synthetic room over every clip of the batch (frames and masks
+                    # stay as they were - a room does not change what is said)
+                    roomed = []
+                    for mel, n in zip(batch['mel'], batch['mel_len'], strict=True):
+                        out = mel.clone()
+                        out[:int(n)] = _room_mel(mel[:int(n)], float(cfg['rt60_seconds']),
+                                                 int(cfg['hop']), int(cfg['sample_rate']))
+                        roomed.append(out)
+                    batch['mel'] = torch.stack(roomed)
+                loss = self._loss(self.model, batch, self.device, self.mel_weight, self.len_weight)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 if float(cfg['grad_clip']) > 0:
@@ -488,7 +758,8 @@ class AudioTTSEngine:
                 if self.ema is not None:
                     with torch.no_grad():
                         decay = min(float(cfg['ema_decay']), (1 + len(losses) * batches + b) / (10 + len(losses) * batches + b))
-                        for pe, pm in zip(self.ema.parameters(), self.model.parameters()):
+                        for pe, pm in zip(self.ema.parameters(), self.model.parameters(),
+                                          strict=True):
                             pe.lerp_(pm, 1.0 - decay)
                 running += float(loss.detach())
                 progress.send(epoch, running / (b + 1), None,
@@ -500,6 +771,8 @@ class AudioTTSEngine:
             val = None
             if val_items:
                 val = self._eval_loss(self.ema or self.model, val_items, bs)
+            self.history.append({'epoch': epoch, 'loss': losses[-1], 'val': val,
+                                 'seconds': round(time.time() - t0, 3)})
             progress.send(epoch, losses[-1], val, {'phase': 'train', 'is_epoch_end': True,
                                                    **progress.batch_stage(epoch, epochs, seen, batches, time.time() - t0)})
             if stopped:
@@ -518,8 +791,17 @@ class AudioTTSEngine:
         self.model.eval()
         self.last_train_summary = {'epochs_run': len(losses), 'final_loss': losses[-1] if losses else None,
                                    'best_score': None if best == float('inf') else best,
+                                   'best_epoch': (max(self.history, key=lambda r: -(r['val']
+                                                  if r['val'] is not None else r['loss']))['epoch']
+                                                  if self.history else None),
                                    'clips': len(data), 'stopped': stopped,
-                                   'parameters': self.model.count_parameters()}
+                                   'parameters': self.model.count_parameters(),
+                                   # 2.29
+                                   'cache_hits': self.cache_hits, 'phone_style': self.vocab.style,
+                                   'chars_per_second': chars_per_second,
+                                   'audio_seconds': round(audio_seconds, 1),
+                                   'vocabulary': len(self.vocab), 'history': list(self.history),
+                                   'seconds': round(sum(r['seconds'] for r in self.history), 3)}
         return losses
 
     def _net(self) -> AudioTTS:
@@ -541,21 +823,67 @@ class AudioTTSEngine:
         return mel[0].T.cpu()
 
     def generate(self, text: str, path: Optional[str] = None, speed: float = 1.0,
-                 iterations: Optional[int] = None) -> torch.Tensor:
-        '''Speak `text`: returns the waveform and, with `path`, writes it as a WAV file.'''
-        if not normalize_text(text):
+                 iterations: Optional[int] = None, max_seconds: Optional[float] = None,
+                 gap_seconds: float = 0.12) -> torch.Tensor:
+        '''Speak `text`: returns the waveform and, with `path`, writes it as a WAV file.
+
+        2.29: a text longer than ``max_seconds`` (the clip length the model was trained on;
+        the setting ``max_parse_seconds`` by default) is split into pieces by
+        :func:`split_text`, each spoken on its own and joined with `gap_seconds` of silence -
+        the model keeps predicting lengths it has seen instead of one utterance of a minute.
+        A short text is one piece, as before.
+        '''
+        if not normalize_text(text, self.vocab.style if self.vocab is not None else 'lower'):
             raise ValueError('text is empty')
         cfg = self.config
-        mel = self.generate_mel(text, speed) * MEL_SCALE - MEL_SHIFT
-        wav = mel_to_wav(mel, int(cfg['sample_rate']), int(cfg['n_fft']), int(cfg['hop']),
-                         float(cfg['fmin']), float(cfg['fmax']),
-                         int(iterations or cfg['griffin_iters']))
+        rate = int(cfg['sample_rate'])
+        limit = float(max_seconds if max_seconds is not None else cfg['max_parse_seconds'])
+        pieces = split_text(text, limit)
+        gap = torch.zeros(max(0, int(float(gap_seconds) * rate)))
+        parts: list[torch.Tensor] = []
+        for i, piece in enumerate(pieces):
+            if i:
+                parts.append(gap)
+            mel = self.generate_mel(piece, speed) * MEL_SCALE - MEL_SHIFT
+            parts.append(mel_to_wav(mel, rate, int(cfg['n_fft']), int(cfg['hop']),
+                                    float(cfg['fmin']), float(cfg['fmax']),
+                                    int(iterations or cfg['griffin_iters'])))
+        wav = torch.cat(parts) if parts else torch.zeros(0)
+        if wav.numel():
+            # each piece is peak-normalised by mel_to_wav: one level for the whole text
+            wav = wav / wav.abs().max().clamp(min=1e-8) * 0.95
         if path:
-            write_wav(path, wav, int(cfg['sample_rate']))
+            write_wav(path, wav, rate)
+        self.last_generation = {'pieces': len(pieces), 'seconds': wav.numel() / max(1, rate)}
         return wav
 
-    def evaluate(self, folder: str, max_clips: int = 64) -> dict[str, float]:
-        '''Mean mel L1 loss and the mean relative error of the predicted length on a folder.'''
+    def speak_to_folder(self, texts: Sequence[str], folder: str, speed: float = 1.0,
+                        iterations: Optional[int] = None) -> list[str]:
+        """Speak every text of `texts` into `folder` as ``0001.wav``, ``0002.wav``, …
+
+        2.29: a batch of texts (a list of sentences, a whole document split by
+        :func:`split_text`) without a loop and a WAV write of one's own; returns the files.
+        """
+        os.makedirs(folder, exist_ok=True)
+        written: list[str] = []
+        for text in texts:
+            if not normalize_text(text, self.vocab.style if self.vocab is not None else 'lower'):
+                continue                          # an empty line is no clip, and no number
+            path = os.path.join(folder, f'{len(written) + 1:04d}.wav')
+            self.generate(text, path, speed=speed, iterations=iterations)
+            written.append(path)
+        return written
+
+    def evaluate(self, folder: str, max_clips: int = 64, audio: bool = False,
+                 iterations: Optional[int] = None) -> dict[str, float]:
+        '''Mean mel L1 loss and the mean relative error of the predicted length on a folder.
+
+        2.29: with ``audio=True`` every clip is also spoken and compared with its recording
+        (:func:`auralite.audio_dsp.audio_quality`): ``audio_lsd_db``, ``audio_snr_db`` and
+        ``audio_length_ratio`` are the means. The mel numbers say how the model's
+        spectrograms compare; these say what the vocoder produces - two models with the same
+        mel L1 can sound different once Griffin-Lim has its say.
+        '''
         net = self._net().to(self.device).eval()
         pairs = scan_audio_folder(folder)[:max(1, int(max_clips))]
         data = AudioClipDataset(pairs, self.vocab, self.config)
@@ -568,7 +896,26 @@ class AudioTTSEngine:
                 t = tokens.unsqueeze(0).to(self.device)
                 _, log_len = net.encode(t, torch.ones_like(t, dtype=torch.bool))
                 rel += abs(float(torch.exp(log_len)) - mel.shape[0]) / mel.shape[0]
-        return {'mel_l1': loss, 'length_error': rel / len(data), 'clips': float(len(data))}
+        result: dict[str, float] = {'mel_l1': loss, 'length_error': rel / len(data),
+                                    'clips': float(len(data))}
+        if audio:
+            measured = [(path, text) for path, text in pairs[:len(data)]]
+            scores = []
+            for path, text in measured:
+                try:
+                    wav, _ = read_wav(path, int(self.config['sample_rate']))
+                except Exception:
+                    continue
+                spoken = self.generate(text, iterations=iterations)
+                quality = audio_quality(spoken, wav, int(self.config['sample_rate']),
+                                        int(self.config['n_fft']), int(self.config['hop']),
+                                        int(self.config['n_mels']))
+                scores.append(quality)
+            if scores:
+                for key in ('lsd_db', 'snr_db', 'length_ratio', 'mel_l1'):
+                    result[f'audio_{key}'] = sum(s[key] for s in scores) / len(scores)
+                result['audio_clips'] = float(len(scores))
+        return result
 
     def save_model(self, path: str) -> None:
         '''A checkpoint: `*.safetensors` (pickle-free, with JSON metadata) or a `.pt` file.'''
@@ -577,18 +924,25 @@ class AudioTTSEngine:
         state = {k: v.detach().contiguous().cpu() for k, v in self.model.state_dict().items()}
         ema = ({k: v.detach().contiguous().cpu() for k, v in self.ema.state_dict().items()}
                if self.ema is not None else None)
+        # 2.29: everything a later run needs to say what this model is, not only to load it
+        extra: dict[str, Any] = {'checkpoint_version': CHECKPOINT_VERSION,
+                                 'vocab': self.vocab.to_dict(),
+                                 'history': list(self.history),
+                                 'summary': {k: v for k, v in self.last_train_summary.items()
+                                             if k != 'history'}}
         if str(path).lower().endswith('.safetensors'):
             from auralite.engine.safe_io import save_safetensors_checkpoint
             tensors = {f'model.{k}': v for k, v in state.items()}
             meta: dict[str, Any] = {'format': CHECKPOINT_FORMAT, 'config': self.config,
-                                    'chars': self.vocab.chars}
+                                    'chars': self.vocab.chars, **extra}
             if ema is not None:
                 tensors.update({f'ema.{k}': v for k, v in ema.items()})
                 meta['has_ema'] = True
             save_safetensors_checkpoint(path, tensors, meta, meta_key='auralite-audio')
             return
         torch.save({'format': CHECKPOINT_FORMAT, 'config': self.config,
-                    'chars': self.vocab.chars, 'model_state': state, 'ema_state': ema}, path)
+                    'chars': self.vocab.chars, 'model_state': state, 'ema_state': ema, **extra},
+                   path)
 
     def load_model(self, path: str, allow_unsafe: bool = False) -> dict[str, Any]:
         '''Load a checkpoint written by :meth:`save_model`; returns its config.'''
@@ -602,7 +956,9 @@ class AudioTTSEngine:
 
             ckpt = {'format': raw.get('format'), 'config': raw.get('config', {}),
                     'chars': raw.get('chars', []), 'model_state': part('model.'),
-                    'ema_state': part('ema.') if raw.get('has_ema') else None}
+                    'ema_state': part('ema.') if raw.get('has_ema') else None,
+                    'vocab': raw.get('vocab'), 'history': raw.get('history'),
+                    'summary': raw.get('summary')}
         else:
             from auralite.engine.safe_io import safe_torch_load
             ckpt = safe_torch_load(path, map_location='cpu', allow_unsafe=allow_unsafe)
@@ -610,11 +966,20 @@ class AudioTTSEngine:
             raise ValueError('Not an AuraLite audio (TTS) checkpoint.')
         cfg = dict(self.DEFAULTS)
         cfg.update(ckpt['config'])
-        vocab = CharVocab(ckpt['chars'])
+        # 2.29: a v2 checkpoint carries the conversion and the loss weights of its run
+        vocab_meta = ckpt.get('vocab') or {}
+        if vocab_meta and not cfg.get('phone_style'):    # the text form, if the config lacks it
+            cfg['phone_style'] = vocab_meta.get('style') or 'lower'
+        vocab = CharVocab.from_checkpoint(ckpt['chars'], vocab_meta)
+        self.phone_style = vocab.style
         model = self._build(cfg, len(vocab))
         model.load_state_dict(ckpt['model_state'])
         model.eval()
         self.config, self.vocab, self.model, self.ema = cfg, vocab, model, None
+        self.mel_weight = float(cfg.get('mel_weight', 1.0))
+        self.len_weight = float(cfg.get('len_weight', 0.1))
+        self.history = list(ckpt.get('history') or [])
+        self.last_train_summary = dict(ckpt.get('summary') or {})
         if ckpt.get('ema_state'):
             import copy
             self.ema = copy.deepcopy(model)
@@ -624,3 +989,32 @@ class AudioTTSEngine:
 
     def count_parameters(self) -> int:
         return self.model.count_parameters() if self.model is not None else 0
+
+    def describe(self) -> dict[str, Any]:
+        """What is in memory, as a dictionary a report, a CLI line or a window can print.
+
+        2.29: the parameters, the vocabulary size and its conversion, the sample rate, the
+        mel bands, the width and depth, the rate of speech the training set implies
+        (characters per second of audio) and, when the checkpoint kept it, the history. A
+        voice whose ``chars_per_second`` is far from a text's will speak it at the wrong
+        speed - that number is the one to look at first.
+        """
+        cfg = self.config
+        out: dict[str, Any] = {
+            'parameters': self.count_parameters(),
+            'vocabulary': len(self.vocab) if self.vocab is not None else 0,
+            'phone_style': self.vocab.style if self.vocab is not None else cfg.get('phone_style'),
+            'sample_rate': cfg.get('sample_rate'), 'n_mels': cfg.get('n_mels'),
+            'd_model': cfg.get('d_model'), 'n_layers': cfg.get('n_layers'),
+            'n_heads': cfg.get('n_heads'),
+            'chars_per_second': (self.last_train_summary or {}).get('chars_per_second'),
+            'audio_seconds': (self.last_train_summary or {}).get('audio_seconds'),
+        }
+        history = [r for r in self.history if r.get('seconds')]
+        if history:
+            out['seconds_trained'] = round(sum(r['seconds'] for r in history), 1)
+            out['epochs_run'] = len(self.history)
+        summary = self.last_train_summary or {}
+        if summary.get('clips'):
+            out['clips'] = summary['clips']
+        return out

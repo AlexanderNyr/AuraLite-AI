@@ -1,3 +1,119 @@
+# 🎙️ v2.29.0 — the voice learns the text it is given: conversion, long texts, a cache and a room
+
+The text-to-speech trainer of 2.28 spoke one language well: lower-case letters that map to
+sounds one to one, in utterances as long as its training clips, from a folder decoded again
+on every run, measured only by how its spectrograms compared. 2.29 makes it a voice for the
+texts people actually paste in, and gives a run something to compare besides mel L1.
+
+Everything here is backwards compatible: every new setting defaults to the 2.28 behaviour,
+and a 2.28 checkpoint loads and speaks exactly as before (`tests/test_audio_2290.py` checks
+that by stripping the 2.29 keys from a checkpoint and loading it).
+
+- **`phone_style`: the characters a transcript becomes.** 2.28 lower-cased and stopped
+  there, so `Привет` and `привет` were two characters, an accented `é` and a plain `e` were
+  two sounds, and a capitalised word could be UNK. `normalize_text(text, style)` now takes
+  one of `lower` (the old behaviour, still the default), `strip_accent` (Unicode NFD, the
+  combining marks dropped: `Café` → `Cafe`), `fold` (NFKC: full-width `ＡＢＣ１２３` →
+  `ABC123`) or the two combined forms (`lower_strip_accent`, `lower_fold`). A voice for
+  Spanish, French, Portuguese or Vietnamese trains on `cafe` and `café` as one word; a
+  Japanese one keeps its voiced kana, because the styles are a choice, not a fix. The style
+  travels in the checkpoint and is applied to every text the model speaks, and
+  `CharVocab.unknown(text)` lists the characters a model does not know *before* a run.
+- **Long texts are spoken in pieces the model has seen.** The decoder predicts one length
+  for the whole text and the training clips were cut at `max_seconds`, so a pasted paragraph
+  grew into one utterance of a minute at a length far outside the training range.
+  `split_text(text, max_seconds)` cuts at a sentence mark first, then a clause mark, then a
+  space; `generate` speaks each piece and joins them with `gap_seconds` (0.12 s) of silence
+  and one peak level for the whole text. `average characters per second of speech` is now
+  reported too (`audio-info`, `describe()`), because it is the number that tells whether a
+  text will be spoken at its right speed.
+- **A clip cache turns the second run into a file read.** Decoding is the I/O-heavy stage
+  and a fine-tune usually changes the optimization, not the data. With `cache_max_clips`
+  (0 = off) the decoded clips are stored in `$AURALITE_HOME/audio_cache/<settings hash>/`
+  and read back when the settings match; a clip whose modification time, size or transcript
+  changed is decoded again, and the cache is a `weights_only` `.pt` of tensors. The summary
+  says how many clips came from it (`cache_hits`).
+- **The loss has weights.** `mel_weight` (1.0) and `len_weight` (0.1) replace the hard-coded
+  constants, so a run can spend itself on the frames or on the length predictor, whichever
+  is failing; the defaults reproduce 2.28's loss to the digit.
+- **A synthetic room.** `augment_prob` and `rt60_seconds` put a share of the batches through
+  a room that rings for `rt60_seconds`: each clip's spectrogram is smeared forward with an
+  exponential tail and normalised per band, so its fine structure changes and its level does
+  not. A voice trained on dry clips and played through a speaker is in a room the model never
+  saw; both settings default to 0.
+- **Quality that can be heard.** `audio-eval --audio-quality` speaks every clip and compares
+  it with the recording: LSD in dB, SNR in dB and the length ratio
+  (`audio_dsp.audio_quality`, which also reports `mel_l1` and the band energy ratios
+  low/mid/high/top). Two models can rank differently on mel L1 and on what Griffin-Lim
+  finally produces — the number in the report is now the second one.
+- **`audio-info`.** What a checkpoint is, without loading it into an interface: parameters,
+  vocabulary size and conversion, sample rate, mel bands, shape, speech rate, epochs and the
+  per-epoch loss history 2.29 checkpoints keep (v1 files load and simply have none).
+- **CLI and interfaces.** `audio-train --phone-style/--cache/--augment/--rt60`;
+  `audio-generate --text-file` (a whole UTF-8 document) and `--texts/--out-folder` (one line
+  per file, `0001.wav`…), `--max-seconds`, `--gap`; `audio-eval --audio-quality/--iterations`;
+  `audio-info --json`. The Studio *Audio* tab has a *Text and loss* section with all of it,
+  and its *Measure quality* line shows LSD and SNR beside the mel numbers. Every new label is
+  in `auralite/locale/ru.json`.
+- **One STFT window, one mel basis, one rounding.** `audio_dsp.stft_window` (cached),
+  `log_mel_from_magnitude` and `mel_to_linear` are shared by training, evaluation and
+  Griffin-Lim, and `sinusoid` moved to `auralite.engine.layers` so the audio model and the
+  text models round positional encodings the same way.
+
+Tests: `tests/test_audio_2290.py` (27 checks — the five conversions, the split of a long
+text, the cache's identity and invalidation, the room, the loss weights, v1 and v2
+checkpoints, the audio quality numbers, the CLI and the Studio form), plus 34 unchanged i18n
+checks over the 19 new catalogue strings. `docs/audio.md` documents each setting.
+
+# 🧹 v2.28.3 — the audit pass: two red tests, a stale parameter name, and English in the code
+
+An outside read-through of 2.28.2 found two failing tests, a training parameter that was
+accepted and silently ignored, documentation that had drifted from the code, and ~50 lines of
+Russian comments and docstrings inside an otherwise English package. None of it changed a
+number in a measured run; all of it made the repository say what it does.
+
+- **`use_stochastic_round` is gone from `KNOWN_TRAIN_PARAMS`.** It was listed as a training
+  parameter but `_train_impl` never read it, so `train(..., {"use_stochastic_round": False})`
+  was accepted and ignored — exactly the silent typo the list exists to catch. The key that is
+  read is `stochastic_round` (the name the Muon optimizer and the Studio use).
+  `tests/test_training_v29.py::test_known_train_params_match_what_train_reads` is green again.
+- **The Studio's Train form sends the model-building settings only when they are set.** Since
+  2.28 `pretrain_params()` wrote ten more keys (`truncated_init`, `init_std`, `use_layer_scale`,
+  `layer_scale_init`, `fuse_projections`, `stochastic_round`, `native_bf16`, `async_bookkeeper`,
+  `bookkeeper_lag`, `depth_scaled_init`) on every run, twice the rule it follows since 2.24 for
+  the settings of a shape of one's own: a default form sends the `params` of 2.23 and leaves the
+  rest to `train()`'s own defaults. One field keeps being written: `depth_scaled_init`, whose
+  default in the form (True) differs from `train()`'s (False), so dropping it would change what
+  a default form trains. New rule in `_set_init`, `tests/test_studio_v2240.py` and
+  `tests/test_model5_parity.py` state it (`test_the_default_settings_train_as_before` was the
+  second red test).
+- **`README.md`'s *Technical Specifications* describe what the code does:** Muon for the hidden
+  matrices plus AdamW for embeddings/norms/head (AdamW alone with `optimizer="adamw"`), QK-norm,
+  WSD by default (cosine still there), and the one default recipe of 2.12 — instead of the
+  2.4-era "AdamW + cosine", which had been contradicting the section above it for 16 releases.
+- **The same drift in the docs:** the Audio page and the Studio's *Audio tab* heading said
+  "2.28.3" (a version that did not exist yet; the feature shipped in 2.28), and the README and
+  `docs/quickstart.md` still described `CHANGELOG.md` as "what changed in v2.6.5".
+- **The code speaks English.** The 51 Russian comments and docstrings (`engine/bookkeeper.py`,
+  `kernels/stochastic_round.py`, `kernels/swiglu.py`, `engine/{layers,model,optimizers,trainer}.py`
+  and one test message) are translated, and the mis-spellings in them went with them.
+  What a model sees and what a user reads stays English; the Russian interface lives in
+  `auralite/locale/ru.json`, where it belongs.
+- **The two copies of model5's block are gone.** `layers.GroupedQueryAttention` and
+  `layers.PositionWiseFeedForward` were a second, unreferenced implementation of the same
+  block next to `Attention`/`FeedForward` + `TransformerBlock.fuse_projections()` (which build
+  exactly those modules, with the same `_muon_splits`). 91 lines fewer; two tests that only
+  constructed the copies now run the same parity checks through a fused `TransformerBlock`.
+- **The blocking lint step can no longer turn red by itself.** `ruff>=0.5` was unpinned while
+  `ruff check --select E9,F,B` blocks CI: 0.17.7 found `B905` in `audio_engine.py` and
+  `engine/optimizers.py` (two `zip()` calls without `strict`), which turned the job red in code
+  nobody had touched. The lint extra now pins `ruff==0.17.7` and `pyright==1.1.414` like the
+  existing pyright ratchet, and both `zip()` calls say `strict=True`.
+- **A hung test file names itself.** `pytest` gained `timeout = 900` (the `timeouts` extra is
+  `pytest-timeout`), and the `tests` CI job has a second step that runs every file in its own
+  process with a 300-second timeout and fails with `::error::files that failed or timed out: …`
+  — a run that stops making progress used to leave a bare 30-minute timeout and no file name.
+
 # 📦 v2.28.2 — What the first nights on an i5-2400 showed: the numbers on screen
 
 The first real runs of the article's showcase - a model trained from scratch overnight and a

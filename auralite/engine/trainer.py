@@ -1754,8 +1754,8 @@ class TrainerMixin:
             self.hf_path = None
 
             use_gradient_checkpointing = params.get("use_gradient_checkpointing", False)
-            # False по умолчанию: смена инициализации молча меняет обучение
-            # всем, кто просто обновил версию. Включается явным параметром.
+            # False by default: changing the init would silently change training for
+            # everyone who merely upgraded. It is turned on with an explicit parameter.
             depth_scaled_init = params.get("depth_scaled_init", False)
             truncated_init = params.get("truncated_init", False)
             init_std = params.get("init_std", 0.02)

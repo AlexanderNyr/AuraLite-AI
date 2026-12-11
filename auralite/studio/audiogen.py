@@ -28,7 +28,8 @@ PLOT_TITLE = N_("Text-to-speech training loss")
 #: The speech rates Generate accepts.
 MIN_SPEED, MAX_SPEED = 0.25, 4.0
 #: Number fields an empty box means 0 for (off).
-_EMPTY_IS_ZERO = ("val_split", "early_stopping_patience")
+_EMPTY_IS_ZERO = ("val_split", "early_stopping_patience", "augment_prob", "rt60_seconds",
+                  "max_phones")
 
 
 @dataclass(frozen=True)
@@ -47,7 +48,8 @@ class Field:
 #: The sections of the settings, in order: key and title.
 SECTIONS = (("audio", N_("Audio (sound and spectrogram)")),
             ("network", N_("Network (text-to-speech model)")),
-            ("optimization", N_("Optimization")))
+            ("optimization", N_("Optimization")),
+            ("text", N_("Text and loss")))
 
 FIELDS: tuple[Field, ...] = (
     # the sound
@@ -85,6 +87,25 @@ FIELDS: tuple[Field, ...] = (
           tip=N_("Stop when the validation loss has not improved for this many epochs")),
     Field("continue_training", N_("Continue training the model in memory"), False, "bool",
           "optimization"),
+    # 2.29: how the text becomes characters, what the loss weighs, the cache and the room
+    Field("phone_style", N_("Text conversion"), "lower", "choice", "text",
+          ("lower", "strip_accent", "fold", "lower_strip_accent", "lower_fold"),
+          tip=N_("How transcripts become characters: lower case (default), accents dropped, "
+                 "compatibility forms (full-width to ASCII), or both")),
+    Field("max_phones", N_("Most characters (0 = all)"), "0", section="text",
+          tip=N_("The vocabulary keeps the most frequent characters only; 0 keeps them all")),
+    Field("mel_weight", N_("Mel loss weight"), "1.0", "float", "text"),
+    Field("len_weight", N_("Length loss weight"), "0.1", "float", "text",
+          tip=N_("How much the length predictor counts next to the frames")),
+    Field("cache_max_clips", N_("Remember decoded clips (0 = no)"), "0", section="text",
+          tip=N_("A later run on the same folder and settings reads its clips instead of "
+                 "decoding them again")),
+    Field("augment_prob", N_("Room share"), "0.0", "float", "text",
+          tip=N_("The share of the batches with a synthetic room over them (needs RT60)")),
+    Field("rt60_seconds", N_("RT60 (s)"), "0.0", "float", "text",
+          tip=N_("How long the synthetic room rings, e.g. 0.3 (0 = none)")),
+    Field("max_parse_seconds", N_("Longest piece when speaking (s)"), "45.0", "float", "text",
+          tip=N_("A longer text is spoken in pieces of this length, joined by a short gap")),
 )
 FIELD_BY_KEY = {f.key: f for f in FIELDS}
 
@@ -224,10 +245,19 @@ def describe_progress(epoch: Any, total: Any, loss: Any, info: dict | None,
 
 
 def quality_text(result: dict) -> str:
-    """A measurement (:meth:`AudioTTSEngine.evaluate`) in one line."""
+    """A measurement (:meth:`AudioTTSEngine.evaluate`) in one line.
+
+    2.29: with ``audio=True`` the engine also speaks every clip; its LSD and SNR against the
+    recordings follow the mel numbers (a model can win on mel L1 and lose on what is heard).
+    """
     parts = [tr("Mel L1 {loss:.3f} (lower is better)", loss=float(result["mel_l1"])),
              tr("length error {pct:.1f}%", pct=100.0 * float(result.get("length_error") or 0.0)),
              tr("{n} clips", n=int(result.get("clips") or 0))]
+    if result.get("audio_lsd_db") is not None:
+        snr = result.get("audio_snr_db")
+        parts.append(tr("LSD {lsd:.1f} dB", lsd=float(result["audio_lsd_db"])))
+        parts.append(tr("SNR inf dB") if snr == float("inf")
+                     else tr("SNR {snr:.1f} dB", snr=float(snr or 0.0)))
     return " · ".join(parts)
 
 

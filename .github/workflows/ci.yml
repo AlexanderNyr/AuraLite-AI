@@ -98,7 +98,22 @@ jobs:
           sudo apt-get install -y -qq libtk8.6 libtcl8.6 || sudo apt-get install -y -qq python3-tk
           python -c "import tkinter; print('tkinter', tkinter.TkVersion)"
       - name: Tests
+        # 2.28.3: with .[test,timeouts], so `timeout = 900` in pyproject.toml applies - a file
+        # that stops making progress fails with its stacks instead of hanging the leg.
         run: pytest tests/ -q --tb=short --ignore=tests/bench_generation.py --durations=15
+
+      - name: Tests, one file per process
+        # 2.28.3: the suite was run in one process, where a hang shows no file name (it
+        # happened with a 1 GB machine). This leg runs every file with its own timeout and
+        # writes which file did not finish; a failure here names it instead of the job.
+        run: |
+          failed=""
+          for f in tests/test_*.py; do
+            [ "$f" = "tests/bench_generation.py" ] && continue
+            timeout 300 python -m pytest -q --tb=line "$f" \
+              || failed="$failed $f"
+          done
+          test -z "$failed" || { echo "::error::files that failed or timed out:$failed"; exit 1; }
 
   coverage:
     runs-on: ubuntu-latest

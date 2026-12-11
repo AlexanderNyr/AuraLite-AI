@@ -1584,7 +1584,8 @@ def _audio_train_params(args: argparse.Namespace) -> tuple[dict, str | None]:
             params.update(_read_params(args.params))
         except ValueError as err:
             return {}, str(err)
-    for key in ("epochs", "batch_size", "seed", "val_split", "sample_rate"):
+    for key in ("epochs", "batch_size", "seed", "val_split", "sample_rate", "phone_style",
+                "cache_max_clips", "augment_prob", "rt60_seconds"):
         value = getattr(args, key, None)
         if value is not None:
             params[key] = value
@@ -1652,24 +1653,104 @@ def cmd_audio_train(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_utf8(path: str) -> str:
+    """A UTF-8 text file (a byte order mark is fine); OSError and UnicodeDecodeError say so."""
+    with open(path, encoding="utf-8-sig", errors="strict") as f:
+        return f.read()
+
+
 def cmd_audio_generate(args: argparse.Namespace) -> int:
-    """Speak a text with a trained text-to-speech checkpoint and write a WAV file."""
+    """Speak a text (or a file of texts) with a text-to-speech checkpoint and write WAV files.
+
+    2.29: ``--text-file`` speaks a whole document - the engine splits it into pieces the model
+    can speak and joins them; ``--texts`` speaks one line per file into ``--out-folder``.
+    """
     from auralite.audio_engine import AudioTTSEngine
     if not os.path.exists(args.model):
         print(f"error: checkpoint not found: {args.model}", file=sys.stderr)
         return 2
     engine = AudioTTSEngine()
-    engine.load_model(args.model)
-    t0 = time.perf_counter()
     try:
-        wav = engine.generate(args.text, args.out, speed=args.speed,
-                              iterations=args.iterations)
+        engine.load_model(args.model)
+    except (ValueError, RuntimeError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    options = {}
+    if args.max_seconds is not None:
+        options["max_seconds"] = args.max_seconds
+    if args.gap_seconds is not None:
+        options["gap_seconds"] = args.gap_seconds
+    t0 = time.perf_counter()
+    rate = int(engine.config["sample_rate"])
+    try:
+        if args.texts_file:                       # a whole list, one WAV per line
+            try:
+                lines = [line.strip() for line in _read_utf8(args.texts_file).splitlines()]
+            except OSError as err:
+                print(f"error: {err}", file=sys.stderr)
+                return 2
+            texts = [line for line in lines if line]
+            folder = args.out_folder or "speech"
+            written = engine.speak_to_folder(texts, folder, speed=args.speed,
+                                             iterations=args.iterations)
+            if not written:
+                print("error: the file holds no text to speak", file=sys.stderr)
+                return 2
+            total = sum(os.path.getsize(path) for path in written)
+            print(f"saved: {len(written)} WAV files in {folder} ({total / 1024:.0f} KiB, "
+                  f"{time.perf_counter() - t0:.2f}s)")
+            return 0
+        text = args.text
+        if args.text_file:
+            try:
+                text = _read_utf8(args.text_file)
+            except OSError as err:
+                print(f"error: {err}", file=sys.stderr)
+                return 2
+        if not str(text or "").strip():
+            print("error: the text is empty", file=sys.stderr)
+            return 2
+        wav = engine.generate(text, args.out, speed=args.speed,
+                              iterations=args.iterations, **options)
     except ValueError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
-    rate = int(engine.config["sample_rate"])
+    pieces = (getattr(engine, "last_generation", {}) or {}).get("pieces", 1)
+    extra = f", {pieces} pieces" if pieces and pieces > 1 else ""
     print(f"saved: {args.out} ({wav.numel() / rate:.2f}s of audio at {rate} Hz, "
-          f"{time.perf_counter() - t0:.2f}s)")
+          f"{time.perf_counter() - t0:.2f}s{extra})")
+    return 0
+
+
+def cmd_audio_info(args: argparse.Namespace) -> int:
+    """What a text-to-speech checkpoint is: its parameters, vocabulary, rate and history (2.29)."""
+    from auralite.audio_engine import AudioTTSEngine
+    if not os.path.exists(args.model):
+        print(f"error: checkpoint not found: {args.model}", file=sys.stderr)
+        return 2
+    engine = AudioTTSEngine()
+    try:
+        engine.load_model(args.model)
+    except (ValueError, RuntimeError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    info = {"model": args.model, "version": __import__("auralite").__version__,
+            **engine.describe(), "config": dict(engine.config),
+            "history": list(engine.history)}
+    if args.json:
+        print(json.dumps(info))
+        return 0
+    print(f"model: {args.model}")
+    print(f"parameters: {info['parameters']:,} | vocabulary: {info['vocabulary']} "
+          f"({info['phone_style']}) | {info['sample_rate']} Hz, {info['n_mels']} mel bands")
+    print(f"network: width {info['d_model']}, {info['n_layers']} layers, {info['n_heads']} heads")
+    if info.get("chars_per_second"):
+        print(f"speaks: {info['chars_per_second']:.1f} characters per second of audio")
+    if info.get("epochs_run"):
+        print(f"trained: {info['epochs_run']} epochs, {info.get('seconds_trained')} s")
+    for row in info["history"]:
+        val = "" if row.get("val") is None else f" | val {row['val']:.4f}"
+        print(f"  epoch {row['epoch']}: loss {row['loss']:.4f}{val} | {row['seconds']:.1f} s")
     return 0
 
 
@@ -1683,9 +1764,14 @@ def cmd_audio_eval(args: argparse.Namespace) -> int:
         print(f"error: no WAV clips with transcripts under {args.audio}", file=sys.stderr)
         return 2
     engine = AudioTTSEngine()
-    engine.load_model(args.model)
     try:
-        result = engine.evaluate(args.audio, max_clips=args.max_clips)
+        engine.load_model(args.model)
+    except (ValueError, RuntimeError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    try:
+        result = engine.evaluate(args.audio, max_clips=args.max_clips, audio=args.audio_quality,
+                                 iterations=args.iterations)
     except ValueError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
@@ -1696,6 +1782,14 @@ def cmd_audio_eval(args: argparse.Namespace) -> int:
     print(f"mel L1: {result['mel_l1']:.4f}  (lower is better)")
     print(f"length error: {result['length_error'] * 100:.1f}%  "
           f"({int(result['clips'])} clips)")
+    # 2.29: what the vocoder makes of it, next to how the spectrograms compare
+    if "audio_lsd_db" in result:
+        snr = result["audio_snr_db"]
+        print(f"audio quality on {int(result.get('audio_clips', 0))} clips: "
+              f"LSD {result['audio_lsd_db']:.2f} dB, "
+              f"SNR {'inf' if snr == float('inf') else f'{snr:.2f}'} dB, "
+              f"length ratio {result['audio_length_ratio']:.2f}  (lower is better, "
+              f"SNR higher)")
     return 0
 
 
@@ -2482,6 +2576,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int)
     p.add_argument("--val-split", dest="val_split", type=float, default=0.05,
                    help="held-out fraction for the validation loss (default 0.05; 0 = off)")
+    # 2.29
+    p.add_argument("--phone-style", dest="phone_style",
+                   choices=("lower", "strip_accent", "fold", "lower_strip_accent",
+                            "lower_fold"),
+                   help="how transcripts become characters: lower (default), strip_accent "
+                        "(é -> e), fold (full-width -> ASCII), or both")
+    p.add_argument("--cache", dest="cache_max_clips", type=int, nargs="?", const=100000,
+                   default=None, metavar="CLIPS",
+                   help="remember the decoded clips (default 100000): a later run on the "
+                        "same folder and settings skips decoding")
+    p.add_argument("--augment", dest="augment_prob", type=float,
+                   help="share of the batches with a synthetic room over them (0-1); "
+                        "needs --rt60")
+    p.add_argument("--rt60", dest="rt60_seconds", type=float,
+                   help="length of the synthetic room in seconds, e.g. 0.3 (0 = none)")
     p.add_argument("--resume", metavar="CKPT",
                    help="continue training this checkpoint (its architecture is kept)")
     p.add_argument("--samples", metavar="PNG",
@@ -2530,6 +2639,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int)
     p.add_argument("--val-split", dest="val_split", type=float, default=0.05,
                    help="held-out fraction for the validation loss (default 0.05; 0 = off)")
+    # 2.29
+    p.add_argument("--phone-style", dest="phone_style",
+                   choices=("lower", "strip_accent", "fold", "lower_strip_accent",
+                            "lower_fold"),
+                   help="how transcripts become characters: lower (default), strip_accent "
+                        "(é -> e), fold (full-width -> ASCII), or both")
+    p.add_argument("--cache", dest="cache_max_clips", type=int, nargs="?", const=100000,
+                   default=None, metavar="CLIPS",
+                   help="remember the decoded clips (default 100000): a later run on the "
+                        "same folder and settings skips decoding")
+    p.add_argument("--augment", dest="augment_prob", type=float,
+                   help="share of the batches with a synthetic room over them (0-1); "
+                        "needs --rt60")
+    p.add_argument("--rt60", dest="rt60_seconds", type=float,
+                   help="length of the synthetic room in seconds, e.g. 0.3 (0 = none)")
     p.add_argument("--resume", metavar="CKPT",
                    help="continue training this checkpoint (its architecture is kept)")
     p.add_argument("--sample", metavar="WAV",
@@ -2541,12 +2665,27 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("audio-generate", help="speak a text with a text-to-speech checkpoint")
     _add_common_flags(p, suppress_defaults=True)
     p.add_argument("--model", required=True)
-    p.add_argument("--text", required=True, help="the text to speak")
-    p.add_argument("--out", default="speech.wav", help="WAV file (default speech.wav)")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--text", help="the text to speak")
+    source.add_argument("--text-file", dest="text_file",
+                        help="a UTF-8 file to speak (2.29); long texts are spoken in pieces")
+    source.add_argument("--texts", dest="texts_file",
+                        help="a file of texts, one per line, each spoken into --out-folder "
+                             "(2.29)")
+    p.add_argument("--out", default="speech.wav",
+                   help="WAV file (default speech.wav); with --texts, ignored")
+    p.add_argument("--out-folder", dest="out_folder", default="",
+                   help="with --texts: the folder for 0001.wav, 0002.wav, …")
     p.add_argument("--speed", type=float, default=1.0,
                    help="speech rate (default 1.0; above 1 is faster)")
     p.add_argument("--iterations", type=int, default=None,
                    help="Griffin-Lim iterations (default: the model's)")
+    # 2.29
+    p.add_argument("--max-seconds", dest="max_seconds", type=float, default=None,
+                   help="longest piece of speech before the text is split (default: the "
+                        "model's max_parse_seconds, 45 s)")
+    p.add_argument("--gap", dest="gap_seconds", type=float, default=None,
+                   help="silence between pieces in seconds (default 0.12)")
     p.set_defaults(func=cmd_audio_generate)
 
     p = sub.add_parser("audio-eval", help="measure a text-to-speech model: mel L1 loss and "
@@ -2556,8 +2695,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--audio", required=True, help="folder of WAV clips with transcripts")
     p.add_argument("--max-clips", dest="max_clips", type=int, default=64,
                    help="clips to measure (default 64)")
+    # 2.29: speak every clip and compare the audio, not only the spectrograms
+    p.add_argument("--audio-quality", dest="audio_quality", action="store_true",
+                   help="also speak each clip and report LSD/SNR against the recording")
+    p.add_argument("--iterations", type=int, default=None,
+                   help="Griffin-Lim iterations of --audio-quality (default: the model's)")
     p.add_argument("--json", action="store_true", help="print the result as one JSON line")
     p.set_defaults(func=cmd_audio_eval)
+
+    # 2.29: what a text-to-speech checkpoint is
+    p = sub.add_parser("audio-info", help="inspect a text-to-speech checkpoint: parameters, "
+                                          "vocabulary, rate, speech speed, history")
+    _add_common_flags(p, suppress_defaults=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--json", action="store_true", help="print the result as one JSON line")
+    p.set_defaults(func=cmd_audio_info)
 
     # 2.19: what this computer can train, and the desktop app
     p = sub.add_parser("doctor", help="check this computer and recommend a model and settings "

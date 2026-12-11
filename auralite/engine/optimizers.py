@@ -120,7 +120,7 @@ class Muon(optim.Optimizer):
 
                 use_sr     = group.get("stochastic_round", True)
 
-                # Обновляем буффер моментума в FP32 с стохастическим округлением
+                # Update the momentum buffer in FP32, with stochastic rounding back
                 new_buf_fp32 = torch.lerp(buf.float(), grad.float(), 1.0 - momentum)
                 if use_sr:
                     triton_stochastic_round(new_buf_fp32, buf.dtype, out=buf)
@@ -137,7 +137,7 @@ class Muon(optim.Optimizer):
                 if splits is not None:
                     update_chunks = torch.split(update, splits, dim=0)
                     p_chunks = torch.split(p_fp32, splits, dim=0)
-                    for u_chunk, p_chunk in zip(update_chunks, p_chunks):
+                    for u_chunk, p_chunk in zip(update_chunks, p_chunks, strict=True):
                         ortho_chunk = _newton_schulz_ortho(u_chunk, ns_steps, eps)
                         chunk_lr = _muon_adjust_lr(lr, adjust_fn, u_chunk.shape)
                         p_chunk.add_(ortho_chunk.float(), alpha=-chunk_lr)
@@ -177,10 +177,10 @@ def split_parameters_for_muon(model: nn.Module):
 
 
 def setup_native_bf16_precision(model: nn.Module) -> tuple[int, int]:
-    """подготовка параметров для нативного обучения в BF16:
-    - 2D параметры трансформера остаются в bfloat16.
-    - Эмбеддинги, нормализации, LM голова, смещения, и layerscale остаются в float32.
-
+    """Prepare the parameters for native BF16 training:
+    - the transformer's 2-D matrices stay in bfloat16;
+    - embeddings, norms, the LM head, biases and LayerScale stay in float32.
+    Returns ``(kept bf16, kept fp32)``.
     """
     muon_params, adam_decay, adam_no_decay = split_parameters_for_muon(model)
     n_bf16 = 0

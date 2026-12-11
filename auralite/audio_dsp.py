@@ -3,6 +3,13 @@
 Only the standard library (``wave``) and torch: no torchaudio, soundfile or librosa, as the
 project keeps its dependencies short. Waveforms are mono float32 tensors in [-1, 1];
 spectrograms are ``(n_mels, frames)`` log-mel tensors.
+
+2.29: the analysis window is cached and shared by the analysis and the vocoder (phase
+consistency needs the same window on both sides), ``log_mel_from_magnitude`` lets an engine
+that already has a magnitude spectrogram skip a second STFT, ``mel_to_linear`` turns a
+log-mel spectrogram into a magnitude one without a model, and :func:`audio_quality` measures
+how close a waveform is to a reference one - the number that says whether a change to the
+vocoder or to the model helped.
 '''
 from __future__ import annotations
 
@@ -14,8 +21,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-__all__ = ['AUDIO_EXTENSIONS', 'griffin_lim', 'log_mel', 'mel_basis', 'mel_to_wav', 'read_wav',
-           'resample', 'write_wav']
+__all__ = ['AUDIO_EXTENSIONS', 'audio_quality', 'griffin_lim', 'log_mel', 'log_mel_from_magnitude',
+           'mel_basis', 'mel_to_linear', 'mel_to_wav', 'read_wav', 'resample', 'stft_window',
+           'write_wav']
 
 AUDIO_EXTENSIONS = ('.wav',)
 
@@ -90,20 +98,42 @@ def mel_basis(sample_rate: int, n_fft: int, n_mels: int, fmin: float = 0.0,
     return torch.from_numpy(basis)
 
 
+@functools.lru_cache(maxsize=8)
+def stft_window(n_fft: int) -> torch.Tensor:
+    '''The Hann window every STFT here uses (cached: it is the same table for every clip).
+
+    2.29: analysis and vocoder must use the *same* window - Griffin-Lim's phase estimates
+    are only consistent with the magnitudes when the forward and inverse STFT agree.
+    '''
+    return torch.hann_window(int(n_fft))
+
+
+def log_mel_from_magnitude(magnitude: torch.Tensor, sample_rate: int, n_mels: int = 80,
+                           fmin: float = 0.0, fmax: float = 0.0) -> torch.Tensor:
+    '''The natural log of a mel spectrogram from a linear magnitude ``(freq, frames)``.
+
+    2.29: an engine that needs the magnitude spectrogram anyway (the audio engine's mel
+    loss does) takes the STFT once and projects it here, instead of transforming the same
+    clip twice.
+    '''
+    basis = mel_basis(int(sample_rate), magnitude.shape[0] * 2 - 2, n_mels, float(fmin),
+                      float(fmax))
+    return torch.log((basis @ magnitude).clamp(min=1e-5))
+
+
 def log_mel(wav: torch.Tensor, sample_rate: int, n_fft: int = 1024, hop: int = 256,
             n_mels: int = 80, fmin: float = 0.0, fmax: float = 0.0) -> torch.Tensor:
     '''The natural log of the mel spectrogram of `wav`: ``(n_mels, frames)``.'''
-    window = torch.hann_window(n_fft)
-    spec = torch.stft(wav, n_fft, hop, n_fft, window, center=True, return_complex=True)
-    mel = mel_basis(int(sample_rate), n_fft, n_mels, float(fmin), float(fmax)) @ spec.abs()
-    return torch.log(mel.clamp(min=1e-5))
+    spec = torch.stft(wav, n_fft, hop, n_fft, stft_window(n_fft), center=True,
+                      return_complex=True)
+    return log_mel_from_magnitude(spec.abs(), sample_rate, n_mels, fmin, fmax)
 
 
 def griffin_lim(magnitude: torch.Tensor, n_fft: int, hop: int, iterations: int = 48,
                 seed: int = 0) -> torch.Tensor:
     '''A waveform from a linear magnitude spectrogram ``(n_fft // 2 + 1, frames)``: the
     phase is found by iterating STFT and inverse STFT (Griffin-Lim); no vocoder to train.'''
-    window = torch.hann_window(n_fft)
+    window = stft_window(n_fft)
     gen = torch.Generator().manual_seed(int(seed))
     phase = torch.rand(magnitude.shape, generator=gen) * (2.0 * math.pi)
     spec = torch.polar(magnitude, phase)
@@ -115,12 +145,99 @@ def griffin_lim(magnitude: torch.Tensor, n_fft: int, hop: int, iterations: int =
     return torch.istft(spec, n_fft, hop, n_fft, window, center=True)
 
 
+def mel_to_linear(mel: torch.Tensor, sample_rate: int, n_fft: int = 1024,
+                  fmin: float = 0.0, fmax: float = 0.0) -> torch.Tensor:
+    '''A linear magnitude spectrogram ``(n_fft // 2 + 1, frames)`` from a log-mel one.
+
+    2.29: split out of :func:`mel_to_wav` so that the quality measure can compare two mel
+    spectrograms in the linear domain as well; the mel filters are inverted by their
+    pseudo-inverse (``pinv`` is computed for one model, not once per call, by the cache in
+    ``mel_to_wav``).
+    '''
+    basis = mel_basis(int(sample_rate), n_fft, int(mel.shape[0]), float(fmin), float(fmax))
+    return (torch.linalg.pinv(basis) @ torch.exp(mel.float())).clamp(min=1e-8)
+
+
 def mel_to_wav(mel: torch.Tensor, sample_rate: int, n_fft: int = 1024, hop: int = 256,
                fmin: float = 0.0, fmax: float = 0.0, iterations: int = 48) -> torch.Tensor:
     '''A waveform from a log-mel spectrogram ``(n_mels, frames)``: the mel filters are
     inverted by a pseudo-inverse, then Griffin-Lim finds the phase. Peak-normalised.'''
-    basis = mel_basis(int(sample_rate), n_fft, int(mel.shape[0]), float(fmin), float(fmax))
-    linear = (torch.linalg.pinv(basis) @ torch.exp(mel.float())).clamp(min=1e-8)
+    linear = mel_to_linear(mel, sample_rate, n_fft, fmin, fmax)
     wav = griffin_lim(linear, n_fft, hop, iterations)
     peak = float(wav.abs().max()) if wav.numel() else 0.0
     return wav / peak * 0.95 if peak > 0 else wav
+
+
+def _band_energy(magnitude: torch.Tensor, sample_rate: int, edges=(0, 300, 1000, 3000, None)
+                 ) -> torch.Tensor:
+    '''Energy per frequency band of a magnitude spectrogram: ``(freq, frames)`` -> ``(bands,)``.'''
+    n_freq = magnitude.shape[0]
+    bin_hz = (sample_rate / 2.0) / max(1, n_freq - 1)
+    power = magnitude.float().pow(2).sum(dim=1)
+    out = []
+    for lo, hi in zip(edges[:-1], edges[1:], strict=True):
+        first = int(lo / bin_hz)
+        last = n_freq if hi is None else max(first, int(hi / bin_hz))
+        out.append(power[first:last].sum())
+    total = torch.stack(out).sum().clamp(min=1e-12)
+    return torch.stack(out) / total
+
+
+def _log_spectral_distance(a: torch.Tensor, b: torch.Tensor) -> float:
+    '''Log-spectral distance in dB between two magnitude spectrograms of one shape.'''
+    frames = min(a.shape[-1], b.shape[-1])
+    if frames == 0:
+        return 0.0
+    la = torch.log(a[:, :frames].float().pow(2).clamp(min=1e-8))
+    lb = torch.log(b[:, :frames].float().pow(2).clamp(min=1e-8))
+    return float((la - lb).pow(2).mean().sqrt() * (10.0 / math.log(10.0)))
+
+
+def audio_quality(generated: torch.Tensor, reference: torch.Tensor, sample_rate: int,
+                  n_fft: int = 1024, hop: int = 256, n_mels: int = 80) -> dict[str, float]:
+    '''How close a generated waveform is to a reference one, without a model or a packet.
+
+    2.29: mel L1 (the training loss, on ``(n_mels, frames)`` log-mels) says how the
+    *spectrograms* compare but not what the ear gets - Griffin-Lim iterations, the window or
+    a normalisation change all move the audio and leave the mel nearly untouched. The numbers
+    here are computed from linear magnitude spectrograms, so they see those changes:
+
+    * ``lsd_db`` - log-spectral distance: the RMS difference of the two log spectra, in dB
+      (lower is better; 0 is identical);
+    * ``band_ratio`` - the generated over the reference energy in four bands (0-300,
+      300-1000, 1000-3000, 3000+ Hz): 1.0 is the same balance, above 1 is too bright;
+    * ``snr_db`` - the reference energy over the energy of the difference, in dB, on the
+      overlapping length (``inf`` for identical audio);
+    * ``length_ratio`` - the generated length over the reference length, so a too-long or
+      too-short clip shows up as well as a wrong timbre.
+    '''
+    if generated.numel() == 0 or reference.numel() == 0:
+        raise ValueError('both waveforms must not be empty')
+    gen = generated.detach().float().flatten()
+    ref = reference.detach().float().flatten()
+    gen_spec = torch.stft(gen, int(n_fft), int(hop), int(n_fft), stft_window(int(n_fft)),
+                          center=True, return_complex=True).abs()
+    ref_spec = torch.stft(ref, int(n_fft), int(hop), int(n_fft), stft_window(int(n_fft)),
+                          center=True, return_complex=True).abs()
+    frames = min(gen_spec.shape[-1], ref_spec.shape[-1])
+    n = min(gen.numel(), ref.numel())
+    diff = gen[:n] - ref[:n]
+    energy = float(ref[:n].pow(2).sum())
+    noise = float(diff.pow(2).sum())
+    snr = float('inf') if noise <= 0.0 else (10.0 * math.log10(energy / noise) if energy > 0 else 0.0)
+    mel_gen = log_mel_from_magnitude(gen_spec, sample_rate, n_mels)
+    mel_ref = log_mel_from_magnitude(ref_spec, sample_rate, n_mels)
+    mel_frames = min(mel_gen.shape[-1], mel_ref.shape[-1])
+    bands_gen = _band_energy(gen_spec[:, :frames], sample_rate)
+    bands_ref = _band_energy(ref_spec[:, :frames], sample_rate)
+    return {
+        'lsd_db': _log_spectral_distance(gen_spec, ref_spec),
+        'snr_db': snr,
+        'length_ratio': gen.numel() / max(1, ref.numel()),
+        'mel_l1': float((mel_gen[:, :mel_frames] - mel_ref[:, :mel_frames]).abs().mean())
+        if mel_frames else 0.0,
+        'band_ratio_low': float(bands_gen[0] / bands_ref[0].clamp(min=1e-12)),
+        'band_ratio_mid': float(bands_gen[1] / bands_ref[1].clamp(min=1e-12)),
+        'band_ratio_high': float(bands_gen[2] / bands_ref[2].clamp(min=1e-12)),
+        'band_ratio_top': float(bands_gen[3] / bands_ref[3].clamp(min=1e-12)),
+    }

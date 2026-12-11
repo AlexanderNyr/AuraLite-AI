@@ -13,9 +13,10 @@ def swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
 
 
 def apply_swiglu(gate_up: torch.Tensor) -> torch.Tensor:
-    """Враппер для SwiGLU.
+    """SwiGLU over a fused ``gate_up`` projection: ``silu(gate) * up``.
 
-    Использует лайгер кернел или фалбек.
+    Uses the Liger kernel on CUDA when it is installed, the plain PyTorch expression
+    otherwise.
     """
     if HAS_LIGER and gate_up.is_cuda:
         shape = gate_up.shape

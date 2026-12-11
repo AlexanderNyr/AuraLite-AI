@@ -32,13 +32,21 @@ TINY = {"d_model": 32, "n_heads": 2, "n_layers": 1, "d_ff": 64, "seq_length": 16
 # ----------------------------------------------------------------------
 def test_the_default_settings_train_as_before():
     """2.23's params for the default settings, key for key: the new fields stay out of
-    them until they are set."""
+    them until they are set.
+
+    2.28: one field broke that rule - ``depth_scaled_init``, which the train tab has written
+    since 2.28 (its True default differs from ``train()``'s False, so dropping it would change
+    what a default form trains). It is therefore part of a default form's params; every other
+    field of the 2.28 model-building group still appears only when a user sets it
+    (``tests/test_model5_parity.py::test_pretrain_params_mapping``).
+    """
     assert pretrain_params(TrainSettings(), "text") == {
         "d_model": 256, "n_layers": 8, "n_heads": 4, "n_kv_heads": 2, "d_ff": 768,
         "seq_length": 256, "batch_size": 32, "epochs": 100, "tokenizer": "bpe",
         "bpe_vocab_size": 512, "val_split": 0.1, "memory_plan": "auto",
         "continue_training": False, "use_gradient_checkpointing": False,
-        "early_stopping_patience": "auto", "progress_every_seconds": 0.5}
+        "early_stopping_patience": "auto", "progress_every_seconds": 0.5,
+        "depth_scaled_init": True}
     dialogs = pretrain_params(TrainSettings(), "dialogs")
     assert not {"chat_template", "prompt_loss_weight", "dialog_packing"} & set(dialogs)
 

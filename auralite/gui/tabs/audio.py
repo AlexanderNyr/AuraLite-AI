@@ -410,7 +410,8 @@ class AudioTabMixin:
 
         def work():
             try:
-                result = engine.evaluate(folder, max_clips=64)
+                # 2.29: spoken clips compared with the recordings, not only the spectrograms
+                result = engine.evaluate(folder, max_clips=64, audio=True)
             except Exception as exc:
                 self.root.after(0, self._audio_op_failed, exc)
                 return

@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auralite-ai"
-version = "2.28.2"
+version = "2.29.0"
 description = "Train, fine-tune and run language models on your own PC: native engine, QLoRA, GGUF and Hugging Face export, a desktop app (AuraLite Studio) and an OpenAI-compatible server"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -75,7 +75,9 @@ test = ["pytest>=7", "pytest-cov>=4", "hypothesis>=6", "pytest-benchmark>=4",
         # 2.17: the official OpenAI client reads JSON mode and tool calls from
         # the server (tests/test_server_structured_v217.py)
         "openai>=1.40"]
-lint = ["ruff>=0.5", "pyright>=1.1"]
+# 2.28.3: ruff is pinned like pyright - a new release adds rules, and the blocking
+# `ruff check --select E9,F,B` step turned red on B905 in code nobody had touched.
+lint = ["ruff==0.17.7", "pyright==1.1.414"]
 # v2.6.6: llama-cpp-python left `full` for its own `gguf` extra. PyPI only has its
 # source distribution, so every `pip install '.[full]'` compiled llama.cpp (and
 # failed on Windows without build tools). Install `gguf` with the prebuilt
@@ -113,7 +115,11 @@ data = ["datasets>=2.18", "pyarrow>=14", "zstandard>=0.22", "tokenizers>=0.15"]
 # bring a Visual C++ runtime (msvcp140 14.29 / 14.39) that PyTorch 2.9+ cannot load on
 # Windows once Qt has loaded it - and 6.9.3 is the last Qt for processors without SSE4.2.
 studio = ["PySide6-Essentials>=6.9.3"]
-dev = ["auralite-ai[test,lint,full,serve,rag,data,studio]"]
+# 2.28.3: the suites that hang on a small machine, one file per process with a timeout
+# (the full `pytest` run could stop making progress with no sign of which file did it).
+timeouts = ["pytest-timeout>=2.3"]
+# Same-time timeout for a whole file: `pytest tests/` may still run every file in one process.
+dev = ["auralite-ai[test,lint,full,serve,rag,data,studio,timeouts]"]
 
 [tool.setuptools.packages.find]
 # 2.7.0: one import package. The flat layout installed 16 top-level names
@@ -141,6 +147,10 @@ ignore = ["E501"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--tb=line"
+# 2.28.3: no test file may hold the run forever. The full suite once stopped advancing
+# inside one file with nothing in the log to say which; a file that exceeds this is
+# reported as a failure with its stacks (faulthandler below still dumps every thread at 600 s).
+timeout = 900
 # 2.14: a test that runs for 10 minutes dumps the stack of every thread (the
 # 2.13 Windows leg hung without a trace; the CI job also has a time limit).
 faulthandler_timeout = 600

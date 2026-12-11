@@ -19,8 +19,7 @@ from auralite.engine.optimizers import Muon, _muon_adjust_lr, _newton_schulz_ort
 from auralite.engine.layers import (
     Attention,
     FeedForward,
-    GroupedQueryAttention,
-    PositionWiseFeedForward,
+    TransformerBlock,
 )
 from auralite.engine.model import ModernTransformer
 from auralite.engine.bookkeeper import AsyncBookkeeper
@@ -141,10 +140,17 @@ class TestMuonSplitsAndFusedProjections:
         diff = (out_unfused - out_fused).abs().max().item()
         assert diff < 1e-6, f"Fused FeedForward output differed: {diff}"
 
-    def test_positionwise_feedforward_model5_class(self):
-        """PositionWiseFeedForward matches expected model5 architecture."""
+    def test_fused_feedforward_model5_architecture(self):
+        """FeedForward once fused is the model5 architecture: one gate_up projection.
+
+        2.28.3: this checked the separate `PositionWiseFeedForward` copy of model5.py; that
+        copy was removed in favour of `FeedForward.fuse_projections()`, which produces the
+        same module (one gate_up_proj with _muon_splits, one down projection).
+        """
         d_model, d_ff = 32, 64
-        ff = PositionWiseFeedForward(d_model, d_ff)
+        ff = FeedForward(d_model, d_ff)
+        ff.fuse_projections()
+        assert ff.fused is True
         assert hasattr(ff.gate_up_proj.weight, "_muon_splits")
         assert ff.gate_up_proj.weight._muon_splits == (d_ff, d_ff)
 
@@ -170,15 +176,23 @@ class TestMuonSplitsAndFusedProjections:
         diff = (out_before - out_after).abs().max().item()
         assert diff < 1e-5, f"Fused attention output differed: {diff}"
 
-    def test_grouped_query_attention_model5_class(self):
-        """GroupedQueryAttention class from model5 executes forward pass correctly."""
+    def test_fused_grouped_query_attention_runs(self):
+        """The attention of a fused block has one W_qkv with _muon_splits and runs.
+
+        2.28.3: this checked the separate `GroupedQueryAttention` copy of model5.py, which
+        `TransformerBlock.fuse_projections()` replaces; the fused attention keeps the splits
+        so that Muon updates the three parts of W_qkv as it would the separate matrices.
+        """
         d_model, n_heads, n_kv_heads = 64, 4, 2
-        gqa = GroupedQueryAttention(d_model, n_heads, n_kv_heads)
-        assert hasattr(gqa.W_qkv.weight, "_muon_splits")
-        assert gqa.W_qkv.weight._muon_splits == (gqa.q_dim, gqa.kv_dim, gqa.kv_dim)
+        block = TransformerBlock(d_model, n_heads, 128, n_kv_heads, max_seq_len=64)
+        block.fuse_projections()
+        attn = block.attn
+        assert attn.fused_qkv is True
+        assert hasattr(attn.W_qkv.weight, "_muon_splits")
+        assert attn.W_qkv.weight._muon_splits == (attn.q_dim, attn.kv_dim, attn.kv_dim)
 
         x = torch.randn(2, 8, d_model)
-        out = gqa(x)
+        out = block(x)
         assert out.shape == (2, 8, d_model)
 
 
@@ -449,13 +463,14 @@ class TestEndToEndModel5Features:
         d_model, n_heads, n_kv_heads, d_ff = 64, 4, 2, 128
         batch_size, seq_len = 2, 16
 
-        attn = GroupedQueryAttention(d_model, n_heads, n_kv_heads)
-        ffn = PositionWiseFeedForward(d_model, d_ff)
+        block = TransformerBlock(d_model, n_heads, d_ff, n_kv_heads, max_seq_len=16)
+        block.fuse_projections()
+        attn, ffn = block.attn, block.ffn
 
         # Collect parameters for Muon (2D weights with splits)
-        muon_params = [attn.W_qkv.weight, attn.W_o.weight, ffn.gate_up_proj.weight, ffn.down_proj.weight]
+        muon_params = [attn.W_qkv.weight, attn.W_o.weight, ffn.gate_up_proj.weight, ffn.down.weight]
         muon_set = {id(p) for p in muon_params}
-        adam_params = [p for p in list(attn.parameters()) + list(ffn.parameters()) if id(p) not in muon_set]
+        adam_params = [p for p in block.parameters() if id(p) not in muon_set]
 
         optimizer_muon = Muon(muon_params, lr=0.01, momentum=0.95, nesterov=True)
         optimizer_adam = torch.optim.AdamW(adam_params, lr=1e-3)
@@ -468,8 +483,7 @@ class TestEndToEndModel5Features:
             optimizer_muon.zero_grad()
             optimizer_adam.zero_grad()
 
-            h = attn(x)
-            out = ffn(h)
+            out = block(x)
 
             loss = (out ** 2).mean()
             loss.backward()
@@ -641,15 +655,23 @@ class TestModel5GUIAndSerialization:
         )
         p = pretrain_params(s, data_kind="text")
         assert p["depth_scaled_init"] is False
-        assert p["truncated_init"] is True
+        # 2.28: a value equal to the field's default is left to `train()` (its own default,
+        # not the form's), so `truncated_init=True`, `stochastic_round=True` and
+        # `async_bookkeeper=True` stay out of `params` until one is set differently
+        assert "truncated_init" not in p and "stochastic_round" not in p
+        assert "async_bookkeeper" not in p
         assert math.isclose(p["init_std"], 0.03)
         assert p["use_layer_scale"] is True
         assert math.isclose(p["layer_scale_init"], 5e-4)
         assert p["fuse_projections"] is True
-        assert p["stochastic_round"] is True
         assert p["native_bf16"] is True
-        assert p["async_bookkeeper"] is True
         assert p["bookkeeper_lag"] == 4
+        # ... and a value that differs from the default is written
+        other = pretrain_params(TrainSettings(truncated_init=False, stochastic_round=False,
+                                              async_bookkeeper=False), data_kind="text")
+        assert other["truncated_init"] is False
+        assert other["stochastic_round"] is False
+        assert other["async_bookkeeper"] is False
 
     def test_form_from_params_and_config(self):
         from auralite.studio.trainform import form_from_params, form_from_config

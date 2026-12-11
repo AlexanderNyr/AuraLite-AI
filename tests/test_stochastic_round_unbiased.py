@@ -18,12 +18,12 @@ def _mean(fn, x: torch.Tensor, rounds: int = ROUNDS) -> torch.Tensor:
 def _check(fn, x: torch.Tensor, rounds: int = ROUNDS) -> None:
     mean = _mean(fn, x, rounds)
     err = mean - x
-    quantum = float((x.abs() * 2 ** -8).mean())      # шаг сетки bf16
+    quantum = float((x.abs() * 2 ** -8).mean())      # one bf16 grid step
     pos = float(err[x > 0].mean())
     neg = float(err[x < 0].mean())
-    assert abs(pos) < 0.05 * quantum, f"смещение на положительных: {pos:.3e} (квант {quantum:.3e})"
-    assert abs(neg) < 0.05 * quantum, f"смещение на отрицательных: {neg:.3e} (квант {quantum:.3e})"
-    assert abs(pos - neg) < 0.05 * quantum, f"разное поведение по знаку: {pos:.3e} vs {neg:.3e}"
+    assert abs(pos) < 0.05 * quantum, f"bias on positive values: {pos:.3e} (quantum {quantum:.3e})"
+    assert abs(neg) < 0.05 * quantum, f"bias on negative values: {neg:.3e} (quantum {quantum:.3e})"
+    assert abs(pos - neg) < 0.05 * quantum, f"different behaviour by sign: {pos:.3e} vs {neg:.3e}"
 
 
 def test_unbiased_unit_scale():
@@ -32,13 +32,13 @@ def test_unbiased_unit_scale():
 
 
 def test_unbiased_small_updates():
-    """Малые обновления (5e-7) — ровно тот режим, ради которого SR и нужен."""
+    """Small updates (5e-7) - exactly the regime stochastic rounding exists for."""
     torch.manual_seed(1)
     _check(stochastic_round_to_dtype, torch.randn(200_000, dtype=torch.float32) * 5e-7)
 
 
 def test_triton_matches_python():
     if not torch.cuda.is_available():
-        return                                        # ветка Triton не исполняется
+        return                                        # the Triton branch is not exercised
     torch.manual_seed(2)
     _check(triton_stochastic_round, torch.randn(100_000, device="cuda", dtype=torch.float32), rounds=32)

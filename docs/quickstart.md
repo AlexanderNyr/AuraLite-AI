@@ -200,11 +200,16 @@ GUI's *Image* tab has the same three types. Details and measurements:
 auralite audio-train --audio clips/ --preset tiny --model voice.pt
 auralite audio-generate --model voice.pt --text "Hello world." --out hello.wav
 auralite audio-eval --model voice.pt --audio clips/           # mel L1 and length error
+auralite audio-eval --model voice.pt --audio clips/ --audio-quality   # + LSD and SNR
+auralite audio-generate --model voice.pt --text-file notes.txt --out notes.wav
+auralite audio-info --model voice.pt                          # shape, rate, history
 ```
 
 A folder of WAV files with a `metadata.csv` (`name|text`) or a `.txt` next to each clip.
-*Tiny* (16 kHz, 2 layers) trains on CPU in a few minutes. The GUI's *Audio* tab has the
-same controls. Details: [audio.md](audio.md).
+*Tiny* (16 kHz, 2 layers) trains on CPU in a few minutes. A voice for a language with
+accents wants `--phone-style lower_strip_accent` (so `café` and `cafe` are one word), and
+`--cache` makes the second run on the same folder skip the decoding. The GUI's *Audio* tab
+has the same controls. Details: [audio.md](audio.md).
 
 ## 3. Generate
 
@@ -381,4 +386,4 @@ offers the same formats.
 
 - `auralite --help` — every command; `auralite info --help` for the diagnostics.
 - [ARCHITECTURE.md](../ARCHITECTURE.md) — module map and the engine's data flow.
-- [CHANGELOG.md](../CHANGELOG.md) — what changed in v2.6.5 and why.
+- [CHANGELOG.md](../CHANGELOG.md) — what changed in every version, from v2.7 to the current one, and why.

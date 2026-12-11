@@ -247,7 +247,7 @@ class Attention(nn.Module):
         self.W_k = nn.Linear(d_model, self.n_kv_heads * self.head_dim, bias=bool(qkv_bias))
         self.W_v = nn.Linear(d_model, self.n_kv_heads * self.head_dim, bias=bool(qkv_bias))
         self.W_o = nn.Linear(n_heads * self.head_dim, d_model, bias=False)
-        # Фьюжнутый QKV с _muon_splits
+        # Fused QKV projection (see fuse_qkv), with _muon_splits for the Muon optimizer
         self.q_dim = n_heads * self.head_dim
         self.kv_dim = self.n_kv_heads * self.head_dim
         self.fused_qkv = False
@@ -556,7 +556,7 @@ class Attention(nn.Module):
             self._cache.truncate(end)
 
     def fuse_qkv(self) -> None:
-        """Фьюзит раздробленные W_q, W_k, W_v в одну матрицу W_qkv применяя _muon_splits."""
+        """Fuse the separate W_q, W_k and W_v into one W_qkv matrix (with _muon_splits)."""
         if self.fused_qkv and self.W_qkv is not None:
             return
         device = self.W_q.weight.device
@@ -733,14 +733,14 @@ class FeedForward(nn.Module):
         self.gate = nn.Linear(d_model, d_ff, bias=False)
         self.up   = nn.Linear(d_model, d_ff, bias=False)
         self.down = nn.Linear(d_ff, d_model, bias=False)
-        # Фьюжнутый Gate Up 
+        # Fused gate/up projection (see fuse_projections), with _muon_splits
         self.fused = False
         self.gate_up_proj: nn.Linear | None = None
         # LoRA adapters (None until enable_lora is called on the parent model)
         self.lora: nn.ModuleDict | None = None
 
     def fuse_projections(self) -> None:
-        """Фьюжит раздробленные gate и up в один gate_up_proj с _muon_splits."""
+        """Fuse the separate `gate` and `up` into one gate_up_proj (with _muon_splits)."""
         if self.fused and self.gate_up_proj is not None:
             return
         device = self.gate.weight.device
@@ -990,7 +990,7 @@ class TransformerBlock(nn.Module):
         return self._forward_impl(x, start_pos, use_cache, capture)
 
     def fuse_projections(self) -> None:
-        """фьюжнутые QKV проэкции и FFN gate/up проэкции."""
+        """Fuse this block's QKV projections and its FFN gate/up projections."""
         if hasattr(self.attn, "fuse_qkv"):
             self.attn.fuse_qkv()
         if hasattr(self.ffn, "fuse_projections"):
@@ -1001,98 +1001,21 @@ class TransformerBlock(nn.Module):
                     expert.fuse_projections()
 
 
-class PositionWiseFeedForward(nn.Module):
-    """FFN с объеденным gate_up_proj и _muon_splits."""
+def sinusoid(positions: torch.Tensor, dim: int) -> torch.Tensor:
+    """Sinusoidal features of float positions ``(B, T)`` -> ``(B, T, dim)``.
 
-    def __init__(self, d_model: int, d_ff: int, bias: bool = False):
-        super().__init__()
-        self.d_model = d_model
-        self.d_ff = d_ff
-        self.gate_up_proj = nn.Linear(d_model, d_ff * 2, bias=bias)
-        self.gate_up_proj.weight._muon_splits = (d_ff, d_ff)
-        self.down_proj = nn.Linear(d_ff, d_model, bias=bias)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from auralite.kernels.swiglu import apply_swiglu
-        weight = getattr(self.gate_up_proj, "weight", None)
-        if isinstance(weight, torch.Tensor) and x.dtype != weight.dtype and not torch.is_autocast_enabled():
-            x = x.to(weight.dtype)
-        gate_up = self.gate_up_proj(x)
-        activated = apply_swiglu(gate_up)
-        return self.down_proj(activated)
+    2.29: moved here from the audio engine, which shares it with the image generator (and
+    imports nothing but the DSP helpers); one implementation, one rounding behaviour.
+    """
+    half = dim // 2
+    freq = torch.exp(-math.log(10000.0) * torch.arange(half, device=positions.device) / max(1, half))
+    angle = positions.unsqueeze(-1).float() * freq
+    out = torch.cat([angle.sin(), angle.cos()], dim=-1)
+    if out.shape[-1] < dim:
+        out = F.pad(out, (0, dim - out.shape[-1]))
+    return out
 
 
-class GroupedQueryAttention(nn.Module):
-    """GQA с фьюжнутым W_qkv и _muon_splits"""
-
-    def __init__(self, d_model: int, num_heads: int, num_kv_heads: int, dropout_rate: float = 0.0):
-        super().__init__()
-        self.d_model = d_model
-        self.num_heads = num_heads
-        self.num_kv_heads = num_kv_heads
-        self.head_dim = d_model // num_heads
-        self.n_rep = self.num_heads // self.num_kv_heads
-
-        self.q_dim = num_heads * self.head_dim
-        self.kv_dim = num_kv_heads * self.head_dim
-        self.W_qkv = nn.Linear(d_model, self.q_dim + 2 * self.kv_dim, bias=False)
-        self.W_qkv.weight._muon_splits = (self.q_dim, self.kv_dim, self.kv_dim)
-        self.W_o = nn.Linear(num_heads * self.head_dim, d_model, bias=False)
-
-        self.dropout_rate = dropout_rate
-        self.q_norm = HeadwiseRMSNorm(self.num_heads, self.head_dim)
-        self.k_norm = HeadwiseRMSNorm(self.num_kv_heads, self.head_dim)
-
-    def forward(self, q_in: torch.Tensor, k_in=None, v_in=None, mask=None, apply_rope: bool = True, cos=None, sin=None):
-        batch_size, seq_len, _ = q_in.shape
-        weight = getattr(self.W_qkv, "weight", None)
-        if isinstance(weight, torch.Tensor) and q_in.dtype != weight.dtype and not torch.is_autocast_enabled():
-            q_in = q_in.to(weight.dtype)
-        qkv = self.W_qkv(q_in)
-        q, k, v = torch.split(qkv, [self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
-
-        q = q.view(batch_size, seq_len, self.num_heads, self.head_dim)
-        k = k.view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
-        v = v.view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
-
-        q = self.q_norm(q)
-        k = self.k_norm(k)
-
-        q = q.transpose(1, 2)
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
-
-        if apply_rope:
-            if cos is None or sin is None:
-                t = torch.arange(seq_len, device=q.device, dtype=torch.float32)
-                inv_freq = 1.0 / (10000.0 ** (torch.arange(0, self.head_dim, 2, device=q.device).float() / self.head_dim))
-                freqs = torch.outer(t, inv_freq)
-                emb = torch.cat((freqs, freqs), dim=-1)
-                cos, sin = emb.cos()[None, :, :].to(dtype=q.dtype), emb.sin()[None, :, :].to(dtype=q.dtype)
-
-            def rotate_half(x_in):
-                x1, x2 = x_in.chunk(2, dim=-1)
-                return torch.cat((-x2, x1), dim=-1)
-
-            cos_bc = cos.unsqueeze(1)
-            sin_bc = sin.unsqueeze(1)
-            q = (q * cos_bc) + (rotate_half(q) * sin_bc)
-            k = (k * cos_bc) + (rotate_half(k) * sin_bc)
-
-        if self.n_rep > 1:
-            k = k[:, :, None, :, :].expand(batch_size, self.num_kv_heads, self.n_rep, seq_len, self.head_dim).reshape(batch_size, self.num_heads, seq_len, self.head_dim)
-            v = v[:, :, None, :, :].expand(batch_size, self.num_kv_heads, self.n_rep, seq_len, self.head_dim).reshape(batch_size, self.num_heads, seq_len, self.head_dim)
-
-        context = F.scaled_dot_product_attention(
-            q, k, v,
-            attn_mask=mask,
-            dropout_p=self.dropout_rate if self.training else 0.0,
-            is_causal=(mask is None),
-        )
-        context = context.transpose(1, 2).contiguous().view(batch_size, seq_len, self.d_model)
-        return self.W_o(context)
-
- # Небольшой рефакторинг
 __all__ = [
     "ROPE_TABLE_PREBUILD",
     "linear_dtype",
@@ -1100,8 +1023,6 @@ __all__ = [
     "HeadwiseRMSNorm",
     "Attention",
     "FeedForward",
-    "PositionWiseFeedForward",
-    "GroupedQueryAttention",
     "Top2MoE",
     "ResidualDropout",
     "TransformerBlock",

@@ -1,13 +1,12 @@
-"""stochastic_round.py - Стохастическое округление для BF16.
+"""stochastic_round.py - stochastic rounding for BF16.
 
-Детерменированное округление обрезает маленькие градиенты
-в ноль если bf16, ухудшая сходимость.
-Стохастическое округление добавляет случайный шум в обрезаныне биты
-и ожидание этого шума эквиалентно обучению в fp32
+Deterministic (round-to-nearest) rounding cuts small gradients to zero in bf16, which costs
+convergence. Stochastic rounding adds random noise to the bits that get truncated, and the
+expectation of that noise equals training in fp32.
 
-Предоставляет:
-- `stochastic_round_to_dtype`: Медленная пайторч версия.
-- `triton_stochastic_round`: Быстрая трайтон версия.
+Provides:
+- `stochastic_round_to_dtype`: the reference PyTorch implementation (slower).
+- `triton_stochastic_round`: the fast Triton kernel, with the PyTorch version as fallback.
 """
 from __future__ import annotations
 
@@ -23,14 +22,14 @@ except ImportError:
 
 
 def stochastic_round_to_dtype(x_fp32: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
-    """округляем с fp32 до target_dtype."""
+    """Round `x_fp32` from fp32 to `target_dtype`."""
     if target_dtype == torch.bfloat16:
-        # Маска знака здесь НЕ нужна: сложение в int32 и маска -65536 выполняют
-        # floor в битовом пространстве, а оно монотонно по значению (для
-        # отрицательных — обращено), поэтому вероятность выбора верхней точки
-        # автоматически равна доле пройденного расстояния. Проверено численно:
-        # при добавлении sign = (x_int >> 31) | 1 отрицательные значения
-        # систематически уходят от нуля (смещение ~4.5e-3 при шкале 1.0).
+        # No sign mask here: adding in int32 and masking with -65536 performs
+        # floor in the bit space, which is monotonic in the value (reversed for
+        # negative numbers), so the probability of picking the upper point is
+        # automatically the fraction of the distance already covered. Measured
+        # numerically: with sign = (x_int >> 31) | 1 added, negative values
+        # drift systematically away from zero (bias ~4.5e-3 at scale 1.0).
         x_int = x_fp32.contiguous().view(torch.int32)
         noise = torch.randint(0, 0x10000, x_fp32.shape, dtype=torch.int32, device=x_fp32.device)
         rounded = ((x_int + noise) & -65536).view(torch.float32)
@@ -62,7 +61,7 @@ if HAS_TRITON:
 
 def triton_stochastic_round(x_fp32: torch.Tensor, target_dtype: torch.dtype,
                            out: torch.Tensor | None = None) -> torch.Tensor:
-    """Трайтон оптимизированная стохастика."""
+    """Stochastic rounding through the Triton kernel (PyTorch fallback off CUDA)."""
     if target_dtype != torch.bfloat16:
         if out is not None:
             out.copy_(x_fp32.to(target_dtype))

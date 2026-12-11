@@ -1,8 +1,9 @@
-"""bookkeeper.py - Асинхронная телеметрия обучения.
+"""bookkeeper.py - asynchronous training telemetry.
 
-Убирает вызовы синхронизации .item на каждом шаге обучения
-переносит лосс и норму асинхронно (non_blocking=True)
-с маленькой задержкой. Execution Unit GPU перестает блокироваться.
+Every training step used to call ``.item()`` on the loss and on the gradient norm, which
+synchronizes the GPU with the CPU: the compute unit waits while the host reads a scalar it
+does not need yet. This module parks those scalars on the queue instead
+(``non_blocking=True``) and reads them a few steps later.
 """
 from __future__ import annotations
 
@@ -17,10 +18,11 @@ logger = logging.getLogger("auralite")
 
 
 class AsyncBookkeeper:
-    """Асинхронный лосс и норма
+    """Asynchronous loss and gradient-norm telemetry.
 
-    Переносит скаляры с GPU на CPU без блокировок (non_blocking=True) и
-    предоставляет настраиваемую задержку (3 шага задержки по дефолту) что бы предотваритить синхронизацию GPU с CPU.
+    Moves scalars from the GPU to the CPU without blocking (``non_blocking=True``) and keeps
+    a configurable lag (3 steps by default), so that reading a value never synchronizes the
+    GPU with the CPU in the middle of a step.
     """
 
     def __init__(self, lag_steps: int = 3, window_size: int = 300):
@@ -38,22 +40,22 @@ class AsyncBookkeeper:
     def submit_losses(self, total_gpu: torch.Tensor,
                       ce_gpu: torch.Tensor | None = None,
                       z_gpu: torch.Tensor | None = None) -> None:
-        """Асинхронно паркует тензоры с GPU в очередь без блокировки."""
+        """Park the GPU tensors on the queue asynchronously, without blocking."""
         total_async = total_gpu.detach().to("cpu", non_blocking=True)
         ce_async = ce_gpu.detach().to("cpu", non_blocking=True) if ce_gpu is not None else None
         z_async = z_gpu.detach().to("cpu", non_blocking=True) if z_gpu is not None else None
         self.loss_queue.append((total_async, ce_async, z_async))
 
     def submit_grad_norm(self, norm_tensor_gpu: torch.Tensor, step: int) -> None:
-        """Асинхронная очередь градиентных норм."""
+        """Queue the gradient norm of `step` asynchronously."""
         cpu_tensor_async = norm_tensor_gpu.detach().to("cpu", non_blocking=True)
         self.grad_norm_queue.append((int(step), cpu_tensor_async))
 
     def process_ready_items(self, force_all: bool = False) -> None:
-        """Забирает готовые элементы старше lag_steps (или все при force_all=True)."""
+        """Consume the items older than ``lag_steps`` (or all of them with ``force_all=True``)."""
         limit = 0 if force_all else self.lag_steps
 
-        # 1. Передаем Лосс
+        # 1. The losses
         while len(self.loss_queue) > limit:
             total_t, ce_t, z_t = self.loss_queue.pop(0)
             t_val = float(total_t.item())
@@ -66,7 +68,7 @@ class AsyncBookkeeper:
             self.running_z_loss += z_val
             self.logged_steps += 1
 
-        # 2. Передаем градиентную норму
+        # 2. The gradient norms
         while len(self.grad_norm_queue) > limit:
             step, ready_tensor = self.grad_norm_queue.pop(0)
             grad_norm_val = float(ready_tensor.item())
@@ -77,7 +79,7 @@ class AsyncBookkeeper:
                 logger.warning("[Async GM] ⚠️ ALARM: Dead gradients (Norm=0.0) at step %d!", step)
 
     def get_avg_losses(self) -> Tuple[float, float, float]:
-        """скользящее среднее (total_loss, ce_loss, z_loss) за последние window_size шагов."""
+        """Moving average of ``(total_loss, ce_loss, z_loss)`` over the last ``window_size`` steps."""
         if not self.recent_losses:
             return 0.0, 0.0, 0.0
         n = len(self.recent_losses)
@@ -88,7 +90,7 @@ class AsyncBookkeeper:
         )
 
     def get_total_avg_losses(self) -> Tuple[float, float, float]:
-        """Кумулятивное срденее по всем шагам."""
+        """Cumulative average over every step logged so far."""
         if self.logged_steps == 0:
             return 0.0, 0.0, 0.0
         return (
@@ -98,7 +100,7 @@ class AsyncBookkeeper:
         )
 
     def reset(self) -> None:
-        """Очищаем очередь."""
+        """Empty the queues and the running averages."""
         self.loss_queue.clear()
         self.grad_norm_queue.clear()
         self.recent_losses.clear()

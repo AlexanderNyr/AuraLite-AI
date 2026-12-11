@@ -281,7 +281,7 @@ generating, saving and opening a generator still work. An image run is a job lik
 training: other tabs wait while it runs, and closing the Studio, or opening another
 generator, asks first when the trained one is not saved.
 
-## The Audio tab (2.28.3)
+## The Audio tab (2.28)
 
 The classic interface's Audio tab: a text-to-speech voice of your own, trained from
 scratch on a folder of WAV clips with transcripts — no pretrained weights, and small

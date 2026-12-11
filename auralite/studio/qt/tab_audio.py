@@ -153,7 +153,8 @@ class AudioTab(QWidget):
         self.save_model_button = QPushButton(tr("Save the model…"))
         self.open_model_button = QPushButton(tr("Open a model…"))
         self.quality_button = QPushButton(tr("Measure the quality"))
-        self.quality_button.setToolTip(tr("Mel L1 loss and length error on the folder's clips "
+        self.quality_button.setToolTip(tr("Mel L1 loss and length error on the folder's clips, "
+                                          "plus the LSD and SNR of the spoken clips "
                                           "(lower is better)"))
         for button in (self.generate_button, self.play_button, self.save_audio_button,
                        self.save_model_button, self.open_model_button, self.quality_button):
@@ -463,7 +464,8 @@ class AudioTab(QWidget):
             return
         engine, folder = self.audio_engine, self.folder
         self.status.setText(tr("Measuring the quality…"))
-        self._run("quality", lambda job: engine.evaluate(folder, max_clips=64),
+        # 2.29: the same measurement as before, and the clips spoken and compared as well
+        self._run("quality", lambda job: engine.evaluate(folder, max_clips=64, audio=True),
                   self._measured, tr("measuring the speech quality"))
 
     def _measured(self, result: Any) -> None:

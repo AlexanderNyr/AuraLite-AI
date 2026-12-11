@@ -144,6 +144,35 @@ def _check(params: dict[str, Any]) -> dict[str, Any]:
     return params
 
 
+#: 2.28: the names of the model-building settings of :class:`TrainSettings`; they are
+#: written into ``params`` only when they differ from their default (see
+#: :func:`_set_init`). Their defaults are what ``train()`` does when it is not told:
+#: a plain GPT-2/LLaMA-style init without depth scaling, truncated init, LayerScale,
+#: fused projections or native BF16.
+_INIT_DEFAULTS: dict[str, Any] = {
+    "truncated_init": True, "init_std": 0.02, "use_layer_scale": False,
+    "layer_scale_init": 1e-4, "fuse_projections": False, "stochastic_round": True,
+    "native_bf16": False, "async_bookkeeper": True, "bookkeeper_lag": 3,
+}
+
+
+def _set_init(params: dict[str, Any], settings: TrainSettings) -> dict[str, Any]:
+    """The model-building settings that differ from their default, as ``params`` keys.
+
+    2.28: written only for a value a user set - the same rule the settings of 2.24 and
+    2.25 above follow - so the default form keeps sending exactly the ``params`` of 2.23
+    and ``train()`` keeps choosing its own defaults for everything unset. ``depth_scaled_init``
+    is the one field whose default and ``train()``'s differ (True vs False): the train tab has
+    written its value since 2.28, and dropping it would change what a default form trains.
+    """
+    params["depth_scaled_init"] = bool(settings.depth_scaled_init)
+    for name, default in _INIT_DEFAULTS.items():
+        value = getattr(settings, name)
+        if value != default:
+            params[name] = float(value) if name == "init_std" else value
+    return params
+
+
 def finetune_params(settings: FineTuneSettings, data_kind: str) -> dict[str, Any]:
     """``params`` for ``engine.train(data, params)`` that fine-tune the model in memory.
 
@@ -310,16 +339,8 @@ def pretrain_params(settings: TrainSettings, data_kind: str) -> dict[str, Any]:
         params["optimizer"] = s.optimizer
     if float(s.time_limit_min) > 0:
         params["time_budget_s"] = 60.0 * float(s.time_limit_min)
-    params["depth_scaled_init"] = bool(s.depth_scaled_init)
-    params["truncated_init"] = bool(s.truncated_init)
-    params["init_std"] = float(s.init_std)
-    params["use_layer_scale"] = bool(s.use_layer_scale)
-    params["layer_scale_init"] = float(s.layer_scale_init)
-    params["fuse_projections"] = bool(s.fuse_projections)
-    params["stochastic_round"] = bool(s.stochastic_round)
-    params["native_bf16"] = bool(s.native_bf16)
-    params["async_bookkeeper"] = bool(s.async_bookkeeper)
-    params["bookkeeper_lag"] = int(s.bookkeeper_lag)
+    # 2.28: the model-building settings, written only when they differ from their defaults
+    _set_init(params, s)
     if int(s.autosave_every) > 0:
         # 2.20: the Studio saves into the run's folder (runs.RunRecorder.checkpoint_params)
         params["autosave_every"] = int(s.autosave_every)

@@ -206,9 +206,9 @@ class ModernTransformer(nn.Module):
         # Modern weight init (GPT-2 / LLaMA style / Truncated normal)
         self.apply(self._init_weights)
 
-        # Depthscaled инициализация по слоям
-        # Масштабирует выходные проекции каждого блока пропорционально 1/sqrt(2 * (layer_idx + 1)),
-        # стабилизируя рост дисперсии в resudsial ветке с ростом глубины.
+        # Depth-scaled init, layer by layer
+        # Scales each block's output projections by 1/sqrt(2 * (layer_idx + 1)), which
+        # stabilises the variance growth in the residual branch as depth grows.
         if self.depth_scaled_init:
             for layer_idx, layer in enumerate(self.layers):
                 layer_scale = 1.0 / math.sqrt(2.0 * (layer_idx + 1))
@@ -378,7 +378,7 @@ class ModernTransformer(nn.Module):
         self.tie_word_embeddings = False
 
     def fuse_projections(self) -> None:
-        """Фьюжнутая линейная проекция (QKV внимание & SwiGLU FFN)."""
+        """Fuse every block's linear projections (attention QKV and SwiGLU FFN)."""
         for layer in self.layers:
             if hasattr(layer, "fuse_projections"):
                 layer.fuse_projections()
