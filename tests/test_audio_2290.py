@@ -7,6 +7,7 @@ room change the numbers, what a checkpoint keeps, and what the CLI and the Studi
 """
 import json
 import math
+import pathlib
 import wave
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 torch = pytest.importorskip("torch")
 np = pytest.importorskip("numpy")
 
+from tests._integration import require  # noqa: E402
 from auralite import audio_dsp  # noqa: E402
 from auralite.audio_engine import (  # noqa: E402
     CHECKPOINT_VERSION, PHONE_STYLES, AudioClipDataset, AudioTTSEngine, CharVocab,
@@ -143,7 +145,8 @@ def test_speak_to_folder_writes_one_wav_per_text(tmp_path):
     engine, _ = _train(tmp_path)
     out = tmp_path / "many"
     written = engine.speak_to_folder(["one", "  ", "two three"], str(out), iterations=2)
-    assert [p.rsplit("/", 1)[-1] for p in written] == ["0001.wav", "0002.wav"]
+    # Path.name, not a split on "/": the tests run on Windows, where the separator is "\\"
+    assert [pathlib.Path(p).name for p in written] == ["0001.wav", "0002.wav"]
     rates = []
     for path in written:
         with wave.open(path) as handle:
@@ -273,6 +276,7 @@ def test_a_version_one_checkpoint_still_loads(tmp_path):
 
 
 def test_safetensors_checkpoint_keeps_the_text_form(tmp_path):
+    require("safetensors")            # skipped on the [test] legs, real in optional-deps
     engine, _ = _train(tmp_path, phone_style="lower_fold")
     path = tmp_path / "tts.safetensors"
     engine.save_model(str(path))

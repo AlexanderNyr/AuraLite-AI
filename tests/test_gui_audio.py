@@ -18,6 +18,7 @@ _importlib.import_module("tkinter.filedialog")
 _importlib.import_module("tkinter.simpledialog")
 
 from tests._gui_harness import InlineThread, build_gui_app, dialog_double  # noqa: E402
+from tests._integration import require  # noqa: E402
 
 RATE = 8000
 TEXTS = ["hello", "world", "good day", "speech", "audio test", "one two"]
@@ -201,12 +202,21 @@ def test_speak_rejects_bad_input(trained, field, value):
     assert errors.called and not app._last_audio_wav
 
 
-def test_save_and_load_model(trained, tmp_path):
+@pytest.mark.parametrize("name", ["voice.pt", "voice.safetensors"])
+def test_save_and_load_model(trained, tmp_path, name):
+    """Both checkpoint formats the dialog offers.
+
+    2.29: the case used to name only a .safetensors file, so on a machine (and a CI leg)
+    without the optional package the saved file did not exist and the assertion failed.
+    The format is a parameter now: .pt always, .safetensors where it can be written.
+    """
+    if name.endswith(".safetensors"):
+        require("safetensors")
     app = trained
-    target = tmp_path / "voice.safetensors"
+    target = tmp_path / name
     with dialog_double("filedialog.asksaveasfilename", str(target)):
         app.save_audio_model()
-    assert target.exists() and "voice.safetensors" in status(app)
+    assert target.exists() and name in status(app)
     app.audio_is_trained = False
     with dialog_double("filedialog.askopenfilename", str(target)):
         app.load_audio_model()

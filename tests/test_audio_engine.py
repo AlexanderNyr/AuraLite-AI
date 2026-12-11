@@ -9,6 +9,7 @@ import pytest
 torch = pytest.importorskip("torch")
 np = pytest.importorskip("numpy")
 
+from tests._integration import require  # noqa: E402
 from auralite import audio_dsp
 from auralite.audio_engine import (
     AUDIO_PRESETS, AudioTTS, AudioTTSEngine, CharVocab, collate_clips, scan_audio_folder,
@@ -138,6 +139,10 @@ def test_train_generate_evaluate(folder, trained, tmp_path):
 
 @pytest.mark.parametrize("name", ["m.pt", "m.safetensors"])
 def test_save_and_load_round_trip(trained, tmp_path, name):
+    if name.endswith(".safetensors"):
+        # the [test] legs of CI have no safetensors: there the case skips, in the
+        # optional-deps job (which installs it) it runs for real
+        require("safetensors")
     path = str(tmp_path / name)
     trained.save_model(path)
     other = AudioTTSEngine()

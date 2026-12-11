@@ -32,7 +32,7 @@ from auralite.audio_dsp import (AUDIO_EXTENSIONS, audio_quality, log_mel, mel_to
 from auralite.engine.layers import sinusoid
 
 __all__ = ["AUDIO_PRESETS", "CHECKPOINT_FORMAT", "SAMPLE_RATES", "normalize_text",
-           "scan_audio_folder", "split_text", "validate_audio_params"]
+           "scan_audio_folder", "sinusoid", "split_text", "validate_audio_params"]
 
 #: 2.28 created the format; 2.29 adds ``checkpoint_version`` (the vocabulary's text form and
 #: the training history travel with it) - a v1 file still loads, unchanged.
@@ -473,15 +473,8 @@ def collate_clips(batch: Sequence[tuple[torch.Tensor, torch.Tensor]]) -> dict[st
 # ======================================================================
 #  Acoustic model: text -> mel frames (non-autoregressive, no external aligner)
 # ======================================================================
-def sinusoid(positions: torch.Tensor, dim: int) -> torch.Tensor:
-    '''Sinusoidal features of float positions (B, T) -> (B, T, dim).'''
-    half = dim // 2
-    freq = torch.exp(-math.log(10000.0) * torch.arange(half, device=positions.device) / max(1, half))
-    angle = positions.unsqueeze(-1).float() * freq
-    out = torch.cat([angle.sin(), angle.cos()], dim=-1)
-    if out.shape[-1] < dim:
-        out = F.pad(out, (0, dim - out.shape[-1]))
-    return out
+#  The frame positions are made features by `sinusoid` of auralite.engine.layers (2.29): one
+#  implementation shared with the text models, imported at the top of this module.
 
 
 class AudioTTS(nn.Module):

@@ -8,6 +8,7 @@ import pytest
 torch = pytest.importorskip("torch")
 np = pytest.importorskip("numpy")
 
+from tests._integration import require  # noqa: E402
 from auralite import audio_dsp  # noqa: E402
 
 RATE = 8000
@@ -77,6 +78,7 @@ def test_cli_audio_train_generate_and_eval(tmp_path, capsys):
 def test_cli_audio_safetensors_and_resume(tmp_path, capsys):
     from auralite.cli import main
 
+    require("safetensors")            # skipped on the [test] legs, real in optional-deps
     model = tmp_path / "tts.safetensors"
     assert _train(main, tmp_path, model) == 0
     assert model.exists()

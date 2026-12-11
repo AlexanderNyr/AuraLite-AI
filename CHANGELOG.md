@@ -65,6 +65,29 @@ text, the cache's identity and invalidation, the room, the loss weights, v1 and 
 checkpoints, the audio quality numbers, the CLI and the Studio form), plus 34 unchanged i18n
 checks over the 19 new catalogue strings. `docs/audio.md` documents each setting.
 
+**What the first CI run on this branch caught, and what changed because of it:**
+
+- `sinusoid` was defined twice in `auralite/audio_engine.py` — imported at the top and still
+  written out mid-module. `ruff check --select E9,F,B` (F811) failed in `lint`; the whole-block
+  definition is gone and the module says where the function lives now. `sinusoid` came back
+  into the module's `__all__`, so `from auralite.audio_engine import sinusoid` keeps working.
+- The Audio tab moved next to Images in the Studio, and three window tests still expected
+  thirteen tabs and the old indices (`studio`, `coverage` jobs): 5 failures on the first run.
+  `test_studio_qt.py` (tab list, `goto("export")`, the Library index, the self-test line) and
+  `test_studio_v2250.py` (the 2.26 tab slice) now name Audio. 99 Qt checks pass.
+- Four tests assumed the optional `safetensors` package wherever they ran: the new
+  `test_audio_2290.py` case, the 2.28 `test_audio_engine.py` round trip and
+  `test_audio_cli.py` case, and `tests/test_gui_audio.py::test_save_and_load_model` — that
+  last one saves a `.safetensors` file and asserted it existed, so on the `[test]` legs,
+  which have no safetensors, it failed on an empty file. They now state the dependency with
+  `tests._integration.require("safetensors")` (skip without the extra, failure in the job that
+  installs it), the GUI case runs once per format (`.pt`, `.safetensors`), and the
+  `optional-deps` job runs all four audio files, as `tests/test_release.py` requires of every
+  file that calls `require()`.
+- One test compared `path.rsplit("/", 1)[-1]` — fine on Linux and macOS, wrong on Windows,
+  where `speak_to_folder` returns backslashes (`tests (windows-latest, 3.11)` failed on it).
+  It uses `pathlib.Path(...).name` now.
+
 # 🧹 v2.28.3 — the audit pass: two red tests, a stale parameter name, and English in the code
 
 An outside read-through of 2.28.2 found two failing tests, a training parameter that was
