@@ -131,8 +131,10 @@ class TestMuonSplitsAndFusedProjections:
         # Enable fused mode
         ff_fused.fuse_projections()
         assert ff_fused.fused is True
-        assert hasattr(ff_fused.gate_up_proj.weight, "_muon_splits")
-        assert ff_fused.gate_up_proj.weight._muon_splits == (d_ff, d_ff)
+        proj = ff_fused.gate_up_proj
+        assert proj is not None                     # fuse_projections() just built it
+        assert hasattr(proj.weight, "_muon_splits")
+        assert proj.weight._muon_splits == (d_ff, d_ff)
 
         out_unfused = ff_unfused(x)
         out_fused = ff_fused(x)
@@ -151,8 +153,10 @@ class TestMuonSplitsAndFusedProjections:
         ff = FeedForward(d_model, d_ff)
         ff.fuse_projections()
         assert ff.fused is True
-        assert hasattr(ff.gate_up_proj.weight, "_muon_splits")
-        assert ff.gate_up_proj.weight._muon_splits == (d_ff, d_ff)
+        proj = ff.gate_up_proj
+        assert proj is not None                     # fuse_projections() just built it
+        assert hasattr(proj.weight, "_muon_splits")
+        assert proj.weight._muon_splits == (d_ff, d_ff)
 
         x = torch.randn(2, 4, d_model)
         out = ff(x)
@@ -169,8 +173,10 @@ class TestMuonSplitsAndFusedProjections:
 
         attn.fuse_qkv()
         assert attn.fused_qkv is True
-        assert hasattr(attn.W_qkv.weight, "_muon_splits")
-        assert attn.W_qkv.weight._muon_splits == (attn.q_dim, attn.kv_dim, attn.kv_dim)
+        qkv = attn.W_qkv
+        assert qkv is not None                      # fuse_qkv() just built it
+        assert hasattr(qkv.weight, "_muon_splits")
+        assert qkv.weight._muon_splits == (attn.q_dim, attn.kv_dim, attn.kv_dim)
 
         out_after = attn(x)
         diff = (out_before - out_after).abs().max().item()
@@ -320,17 +326,21 @@ class TestDepthScaledAndTruncatedInit:
         for l in range(n_layers):
             expected_scale = 1.0 / math.sqrt(2.0 * (l + 1))
 
-            # Check W_o
-            unscaled_std = unscaled.layers[l].attn.W_o.weight.std().item()
-            scaled_std = scaled.layers[l].attn.W_o.weight.std().item()
+            # Check W_o (`.weight` is Optional on nn.Linear to the checker)
+            w_o, w_o_scaled = unscaled.layers[l].attn.W_o.weight, scaled.layers[l].attn.W_o.weight
+            assert isinstance(w_o, torch.Tensor) and isinstance(w_o_scaled, torch.Tensor)
+            unscaled_std = w_o.std().item()
+            scaled_std = w_o_scaled.std().item()
             ratio = scaled_std / unscaled_std
             assert math.isclose(ratio, expected_scale, rel_tol=0.05), (
                 f"Layer {l} attn.W_o ratio {ratio} != expected {expected_scale}"
             )
 
             # Check FFN down
-            unscaled_down_std = unscaled.layers[l].ffn.down.weight.std().item()
-            scaled_down_std = scaled.layers[l].ffn.down.weight.std().item()
+            down, down_scaled = unscaled.layers[l].ffn.down.weight, scaled.layers[l].ffn.down.weight
+            assert isinstance(down, torch.Tensor) and isinstance(down_scaled, torch.Tensor)
+            unscaled_down_std = down.std().item()
+            scaled_down_std = down_scaled.std().item()
             down_ratio = scaled_down_std / unscaled_down_std
             assert math.isclose(down_ratio, expected_scale, rel_tol=0.05), (
                 f"Layer {l} ffn.down ratio {down_ratio} != expected {expected_scale}"
@@ -387,10 +397,10 @@ class TestLayerScale:
         loss.backward()
 
         for layer in model.layers:
-            assert layer.ls_1.grad is not None
-            assert layer.ls_2.grad is not None
-            assert layer.ls_1.grad.abs().sum() > 0
-            assert layer.ls_2.grad.abs().sum() > 0
+            assert layer.ls_1.grad is not None and layer.ls_2.grad is not None
+            grad_1, grad_2 = layer.ls_1.grad, layer.ls_2.grad   # values now, not lookups
+            assert isinstance(grad_1, torch.Tensor) and isinstance(grad_2, torch.Tensor)
+            assert grad_1.abs().sum() > 0 and grad_2.abs().sum() > 0
 
     def test_layer_scale_parameter_split_for_muon(self):
         """LayerScale 1D parameters are automatically routed to AdamW, not Muon."""
@@ -467,8 +477,14 @@ class TestEndToEndModel5Features:
         block.fuse_projections()
         attn, ffn = block.attn, block.ffn
 
-        # Collect parameters for Muon (2D weights with splits)
-        muon_params = [attn.W_qkv.weight, attn.W_o.weight, ffn.gate_up_proj.weight, ffn.down.weight]
+        # Collect parameters for Muon (2D weights with splits); fuse_projections() above
+        # built the two fused modules, so their weights are there
+        assert attn.W_qkv is not None and ffn.gate_up_proj is not None
+        w_qkv, w_gate_up = attn.W_qkv.weight, ffn.gate_up_proj.weight
+        w_o, w_down = attn.W_o.weight, ffn.down.weight
+        assert isinstance(w_qkv, torch.Tensor) and isinstance(w_gate_up, torch.Tensor)
+        assert isinstance(w_o, torch.Tensor) and isinstance(w_down, torch.Tensor)
+        muon_params = [w_qkv, w_o, w_gate_up, w_down]
         muon_set = {id(p) for p in muon_params}
         adam_params = [p for p in block.parameters() if id(p) not in muon_set]
 
@@ -488,7 +504,8 @@ class TestEndToEndModel5Features:
             loss = (out ** 2).mean()
             loss.backward()
 
-            grad_norm = nn.utils.clip_grad_norm_(muon_params + adam_params, max_norm=1.0)
+            all_params = [*muon_params, *adam_params]
+            grad_norm = nn.utils.clip_grad_norm_(all_params, max_norm=1.0)
             bookkeeper.submit_losses(loss.detach())
             bookkeeper.submit_grad_norm(grad_norm, step)
 

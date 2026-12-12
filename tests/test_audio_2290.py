@@ -9,14 +9,19 @@ import json
 import math
 import pathlib
 import wave
+from typing import TYPE_CHECKING
 
 import pytest
 
 torch = pytest.importorskip("torch")
 np = pytest.importorskip("numpy")
 
-from tests._integration import require  # noqa: E402
 from auralite import audio_dsp  # noqa: E402
+from tests._integration import require  # noqa: E402
+
+if TYPE_CHECKING:                     # a type annotation only: nothing is imported at run time
+    from auralite.audio_engine import AudioTTS
+
 from auralite.audio_engine import (  # noqa: E402
     CHECKPOINT_VERSION, PHONE_STYLES, AudioClipDataset, AudioTTSEngine, CharVocab,
     _room_mel,
@@ -55,6 +60,18 @@ def _train(tmp_path, **overrides):
     model = tmp_path / "tts.pt"
     engine.save_model(str(model))
     return engine, model
+
+
+def _trained(tmp_path, **overrides) -> tuple[AudioTTSEngine, "AudioTTS", CharVocab, "pathlib.Path"]:
+    """`_train`, with the model and the vocabulary as values, not as Optional attributes.
+
+    The engine keeps both as ``Optional`` (an engine may know nothing yet), so a test that
+    reads ``engine.model`` gets ``AudioTTS | None`` and the type checker is right to say so.
+    Here the two are asserted once, and the assertions are the ones a test wants anyway.
+    """
+    engine, model = _train(tmp_path, **overrides)
+    assert engine.model is not None and engine.vocab is not None
+    return engine, engine.model, engine.vocab, model
 
 
 # --------------------------------------------------------------------------- the text form
@@ -232,15 +249,15 @@ def test_augmentation_changes_the_loss_of_a_run(tmp_path, monkeypatch):
 
 def test_loss_weights_are_settings(tmp_path):
     from auralite.audio_engine import collate_clips
-    engine, _ = _train(tmp_path)
-    data = AudioClipDataset(scan_audio_folder(str(_folder(tmp_path))), engine.vocab,
+    engine, net, vocab, _ = _trained(tmp_path)
+    data = AudioClipDataset(scan_audio_folder(str(_folder(tmp_path))), vocab,
                             dict(engine.config))
     batch = collate_clips(data.items[:2])
-    engine.model.eval()
+    net.eval()
     with torch.no_grad():
-        one = float(engine._loss(engine.model, batch, torch.device("cpu"), 1.0, 0.1))
-        two = float(engine._loss(engine.model, batch, torch.device("cpu"), 2.0, 0.1))
-        zero = float(engine._loss(engine.model, batch, torch.device("cpu"), 0.0, 0.0))
+        one = float(engine._loss(net, batch, torch.device("cpu"), 1.0, 0.1))
+        two = float(engine._loss(net, batch, torch.device("cpu"), 2.0, 0.1))
+        zero = float(engine._loss(net, batch, torch.device("cpu"), 0.0, 0.0))
     assert zero == 0.0 and two != one
     assert float(engine.mel_weight) == 1.0 and float(engine.len_weight) == 0.1
 
@@ -248,10 +265,11 @@ def test_loss_weights_are_settings(tmp_path):
 # --------------------------------------------------------------------------- checkpoints
 
 def test_checkpoint_version_two_keeps_the_text_form_and_history(tmp_path):
-    engine, model = _train(tmp_path, phone_style="lower_strip_accent", max_phones=64)
+    engine, _, _, model = _trained(tmp_path, phone_style="lower_strip_accent", max_phones=64)
     assert CHECKPOINT_VERSION == 2
     again = AudioTTSEngine()
     again.load_model(str(model))
+    assert again.vocab is not None
     assert again.vocab.style == "lower_strip_accent"
     assert again.history and len(again.history) == engine.last_train_summary["epochs_run"]
     assert again.history[0]["epoch"] == 1
@@ -262,7 +280,7 @@ def test_checkpoint_version_two_keeps_the_text_form_and_history(tmp_path):
 
 
 def test_a_version_one_checkpoint_still_loads(tmp_path):
-    engine, model = _train(tmp_path, sample_rate=RATE)
+    engine, _, _, model = _trained(tmp_path, sample_rate=RATE)
     payload = torch.load(str(model), map_location="cpu", weights_only=False)
     for key in ("vocab", "history", "summary", "checkpoint_version"):
         payload.pop(key, None)                       # what 2.28 wrote
@@ -270,19 +288,19 @@ def test_a_version_one_checkpoint_still_loads(tmp_path):
     torch.save(payload, str(old))
     loaded = AudioTTSEngine()
     loaded.load_model(str(old))
-    assert loaded.vocab.style == "lower" and loaded.history == []
+    assert loaded.vocab is not None and loaded.vocab.style == "lower" and loaded.history == []
     assert loaded.config["sample_rate"] == RATE
     loaded.generate("hello", iterations=1)           # and it still speaks
 
 
 def test_safetensors_checkpoint_keeps_the_text_form(tmp_path):
     require("safetensors")            # skipped on the [test] legs, real in optional-deps
-    engine, _ = _train(tmp_path, phone_style="lower_fold")
+    engine, _, _, _ = _trained(tmp_path, phone_style="lower_fold")
     path = tmp_path / "tts.safetensors"
     engine.save_model(str(path))
     again = AudioTTSEngine()
     again.load_model(str(path))
-    assert again.vocab.style == "lower_fold"
+    assert again.vocab is not None and again.vocab.style == "lower_fold"
 
 
 # --------------------------------------------------------------------------- evaluation

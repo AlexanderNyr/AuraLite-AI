@@ -88,6 +88,26 @@ checks over the 19 new catalogue strings. `docs/audio.md` documents each setting
   where `speak_to_folder` returns backslashes (`tests (windows-latest, 3.11)` failed on it).
   It uses `pathlib.Path(...).name` now.
 
+**What the second run caught** — a different, older set:
+
+- `pyright` went from 251 errors to 256, and the ratchet refuses growth. The five came from this
+  release's own files: `AudioTTSEngine.model` and `.vocab` are `Optional` (an engine may know
+  nothing yet), and `train()`, `generate_mel()`, `evaluate(audio=True)` and the 2.29 tests read
+  them as if they were not. `train()` now keeps the model it trains in a local `net` and says
+  what a resume without a model means; `_need_model()` states the model-and-vocabulary
+  precondition once; the tests assert the values they were already assuming
+  (`_trained()` in `test_audio_2290.py`, an `isinstance(..., torch.Tensor)` before a `.weight`
+  or a `.grad` in `test_model5_parity.py`), which is what those tests wanted to check anyway.
+  All four files are at zero now, and `tests/test_release.py` lost its five unrelated ones.
+- `tests`, "one file per process" (`2.28.3`) ran a bash `for` loop under **PowerShell** on
+  `windows-latest`: `ParserError: Missing opening '(' after keyword 'for'`, with the suite
+  itself green. The step names `shell: bash`. The same step now skips the seven files that
+  cannot pass on the plain `[test]` legs — six need `require()`d packages and
+  `test_studio_qt.py` drives the whole Studio for minutes. Each of them already runs where
+  its packages exist (`integrations` for the `hf` files, `optional-deps` for the rest,
+  `studio` for the Qt one) and in the one-process step above; in this step five were over the
+  300 s timeout and one skipped, and the step called that a failure.
+
 # 🧹 v2.28.3 — the audit pass: two red tests, a stale parameter name, and English in the code
 
 An outside read-through of 2.28.2 found two failing tests, a training parameter that was

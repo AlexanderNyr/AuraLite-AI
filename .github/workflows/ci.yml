@@ -106,10 +106,21 @@ jobs:
         # 2.28.3: the suite was run in one process, where a hang shows no file name (it
         # happened with a 1 GB machine). This leg runs every file with its own timeout and
         # writes which file did not finish; a failure here names it instead of the job.
+        #
+        # 2.29.0: `shell: bash` is the step, not a wish. On the Windows leg the default shell
+        # is PowerShell, which read `for f in ...` as a PowerShell loop and failed with a
+        # ParserError before running a single test (2026-12-11). The file list holds only
+        # tests that need nothing optional: the ones with a `require()` skip by design here
+        # and run in the optional-deps and studio jobs.
+        shell: bash
         run: |
           failed=""
           for f in tests/test_*.py; do
-            [ "$f" = "tests/bench_generation.py" ] && continue
+            case "$f" in
+              tests/bench_generation.py|tests/test_gguf_real.py|tests/test_hf_real.py|\
+              tests/test_hf_native_real.py|tests/test_hf_tokenizer_json_real.py|\
+              tests/test_studio_hf_real.py|tests/test_studio_qt.py) continue ;;
+            esac
             timeout 300 python -m pytest -q --tb=line "$f" \
               || failed="$failed $f"
           done

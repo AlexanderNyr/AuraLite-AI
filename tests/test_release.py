@@ -26,6 +26,7 @@ WORKFLOWS = {p.name: yaml.safe_load(p.read_text(encoding="utf-8"))
 
 def _load_script(name: str):
     spec = importlib.util.spec_from_file_location(name, REPO_ROOT / "scripts" / f"{name}.py")
+    assert spec is not None and spec.loader is not None      # the file this repo ships
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -184,7 +185,9 @@ def test_workflows_use_node24_action_majors(name):
             action, ref = uses.split("@", 1)
             if action not in NODE24_MAJORS:
                 continue
-            major = int(re.match(r"v(\d+)", ref).group(1))
+            version = re.match(r"v(\d+)", ref)
+            assert version is not None, f"{name}: {uses} has no major version"
+            major = int(version.group(1))
             assert major >= NODE24_MAJORS[action], f"{name}: {uses} still runs on Node 20"
 
 
@@ -434,7 +437,9 @@ def test_integrations_job_runs_real_hf_and_llama_cpp_without_skipping():
     # The "minimum" leg installs exactly the lower bounds the `hf` extra promises.
     assert job["strategy"]["matrix"]["hf"] == ["latest", "minimum"]
     text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    hf_extra = re.search(r"^hf = \[(.*)\]$", text, re.M).group(1)
+    match = re.search(r"^hf = \[(.*)\]$", text, re.M)
+    assert match is not None, "pyproject.toml has no `hf = [...]` extra"
+    hf_extra = match.group(1)
     for package, floor in re.findall(r'"([a-z]+)>=([\d.]+)"', hf_extra):
         assert f'"{package}=={floor}.' in joined, (package, floor)
 

@@ -701,21 +701,26 @@ class AudioTTSEngine:
             progress.note('build', 'Building the model')
             if not resume:
                 self.model = self._build(cfg, len(vocab))
+            # the model this call trains, not the attribute: `self.model` is Optional and the
+            # loop below reads it dozens of times
+            net = self.model
+            if net is None:                     # a resume without a model, or a failed build
+                raise RuntimeError('No model to train: build one or load a checkpoint first.')
             # 2.29: the loss' two weights and the cache counter, used by the loop below
             self.mel_weight = float(cfg['mel_weight'])
             self.len_weight = float(cfg['len_weight'])
             self.cache_hits = getattr(data, 'cache_hits', 0)
             self.history = []                       # one row per epoch (the summary keeps it)
             self.vocab, self.config = vocab, cfg
-            self.model.to(self.device)
+            net.to(self.device)
             self.ema = None
             if cfg['use_ema']:
                 import copy
-                self.ema = copy.deepcopy(self.model)
+                self.ema = copy.deepcopy(net)
         except _TrainingStopped as stop:
             self.last_train_summary = {'stopped_during': stop.stage}
             return []
-        opt = torch.optim.AdamW(self.model.parameters(), lr=float(cfg['lr']),
+        opt = torch.optim.AdamW(net.parameters(), lr=float(cfg['lr']),
                                 weight_decay=float(cfg['weight_decay']))
         bs, epochs = int(cfg['batch_size']), int(cfg['epochs'])
         batches = math.ceil(len(train_items) / bs)
@@ -724,7 +729,7 @@ class AudioTTSEngine:
         best, best_state, bad = float('inf'), None, 0
         stopped = False
         for epoch in range(1, epochs + 1):
-            self.model.train()
+            net.train()
             rng.shuffle(train_items)
             t0, running = time.time(), 0.0
             for b in range(batches):
@@ -742,16 +747,16 @@ class AudioTTSEngine:
                                                  int(cfg['hop']), int(cfg['sample_rate']))
                         roomed.append(out)
                     batch['mel'] = torch.stack(roomed)
-                loss = self._loss(self.model, batch, self.device, self.mel_weight, self.len_weight)
+                loss = self._loss(net, batch, self.device, self.mel_weight, self.len_weight)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 if float(cfg['grad_clip']) > 0:
-                    nn.utils.clip_grad_norm_(self.model.parameters(), float(cfg['grad_clip']))
+                    nn.utils.clip_grad_norm_(net.parameters(), float(cfg['grad_clip']))
                 opt.step()
                 if self.ema is not None:
                     with torch.no_grad():
                         decay = min(float(cfg['ema_decay']), (1 + len(losses) * batches + b) / (10 + len(losses) * batches + b))
-                        for pe, pm in zip(self.ema.parameters(), self.model.parameters(),
+                        for pe, pm in zip(self.ema.parameters(), net.parameters(),
                                           strict=True):
                             pe.lerp_(pm, 1.0 - decay)
                 running += float(loss.detach())
@@ -763,7 +768,7 @@ class AudioTTSEngine:
             losses.append(running / seen)
             val = None
             if val_items:
-                val = self._eval_loss(self.ema or self.model, val_items, bs)
+                val = self._eval_loss(self.ema or net, val_items, bs)
             self.history.append({'epoch': epoch, 'loss': losses[-1], 'val': val,
                                  'seconds': round(time.time() - t0, 3)})
             progress.send(epoch, losses[-1], val, {'phase': 'train', 'is_epoch_end': True,
@@ -774,39 +779,49 @@ class AudioTTSEngine:
             if score < best - 1e-6:
                 best, bad = score, 0
                 if cfg['restore_best_weights'] and val is not None:
-                    best_state = {k: v.detach().clone() for k, v in (self.ema or self.model).state_dict().items()}
+                    best_state = {k: v.detach().clone() for k, v in (self.ema or net).state_dict().items()}
             else:
                 bad += 1
                 if int(cfg['early_stopping_patience']) and bad >= int(cfg['early_stopping_patience']):
                     break
         if best_state is not None:
-            (self.ema or self.model).load_state_dict(best_state)
-        self.model.eval()
+            (self.ema or net).load_state_dict(best_state)
+        net.eval()
         self.last_train_summary = {'epochs_run': len(losses), 'final_loss': losses[-1] if losses else None,
                                    'best_score': None if best == float('inf') else best,
                                    'best_epoch': (max(self.history, key=lambda r: -(r['val']
                                                   if r['val'] is not None else r['loss']))['epoch']
                                                   if self.history else None),
                                    'clips': len(data), 'stopped': stopped,
-                                   'parameters': self.model.count_parameters(),
+                                   'parameters': net.count_parameters(),
                                    # 2.29
-                                   'cache_hits': self.cache_hits, 'phone_style': self.vocab.style,
+                                   'cache_hits': self.cache_hits, 'phone_style': vocab.style,
                                    'chars_per_second': chars_per_second,
                                    'audio_seconds': round(audio_seconds, 1),
-                                   'vocabulary': len(self.vocab), 'history': list(self.history),
+                                   'vocabulary': len(vocab), 'history': list(self.history),
                                    'seconds': round(sum(r['seconds'] for r in self.history), 3)}
         return losses
 
+    def _need_model(self) -> CharVocab:
+        """The vocabulary of the model in memory, or the error that says there is none.
+
+        Kept apart from :meth:`_net` so a caller that needs both (text to tokens, frames to
+        a waveform) gets a vocabulary the type checker sees as present, not ``| None``.
+        """
+        if self.vocab is None or (self.ema is None and self.model is None):
+            raise RuntimeError('No model in memory: train or load one first.')
+        return self.vocab
+
     def _net(self) -> AudioTTS:
         net = self.ema or self.model
-        if net is None or self.vocab is None:
+        if net is None:
             raise RuntimeError('No model in memory: train or load one first.')
         return net
 
     def generate_mel(self, text: str, speed: float = 1.0) -> torch.Tensor:
         '''Normalised log-mel ``(n_mels, frames)`` of `text`; `speed` > 1 is faster speech.'''
         net = self._net().to(self.device).eval()
-        tokens = self.vocab.encode(text).unsqueeze(0).to(self.device)
+        tokens = self._need_model().encode(text).unsqueeze(0).to(self.device)
         mask = torch.ones_like(tokens, dtype=torch.bool)
         with torch.no_grad():
             memory, log_len = net.encode(tokens, mask)
@@ -879,7 +894,7 @@ class AudioTTSEngine:
         '''
         net = self._net().to(self.device).eval()
         pairs = scan_audio_folder(folder)[:max(1, int(max_clips))]
-        data = AudioClipDataset(pairs, self.vocab, self.config)
+        data = AudioClipDataset(pairs, self._need_model(), self.config)
         if len(data) == 0:
             raise ValueError(f'no usable clips under {folder}')
         loss = self._eval_loss(net, data.items, int(self.config['batch_size']))
