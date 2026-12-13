@@ -294,8 +294,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[test,studio]" --extra-index-url https://download.pytorch.org/whl/cpu
       - name: AuraLite Studio suites
+        # 2.29.1: a shell of its own, for the line continuations below. Without it this step
+        # runs under pwsh on windows-latest, the backslashes are taken literally and the
+        # second line is executed as a command of its own - "The term '-q' is not recognized
+        # as a name of a cmdlet" - before pytest ever starts. The same trap the per-file step
+        # in the tests job hit in 2.29.0 (`shell: bash` there).
+        shell: bash
         run: |
           python -c "import PySide6; print('PySide6', PySide6.__version__)"
+          # 2.29.1: with the integrations required (AURALITE_REQUIRE_INTEGRATIONS=1, set for
+          # this job) `require()` refuses to skip: test_studio_hf_real.py needs transformers
+          # and fails collection on a machine that has only [test,studio]. The suite's Qt
+          # tests need no transformers - the file is left out here and runs in the
+          # optional-deps and integrations jobs, which install it.
           pytest tests/test_studio_qt.py tests/test_studio_core.py \
                  tests/test_studio_audio_tab.py tests/test_studio_train_tab.py \
                  tests/test_studio_bench_dialog.py tests/test_studio_images_tab.py \

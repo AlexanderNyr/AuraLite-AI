@@ -1,7 +1,23 @@
 # 🔧 v2.29.1 — The Studio's tests caught up
 
-This patch release carries that fix, and the test work that
-went with it — the engine itself is byte-for-byte the one 2.29.0 shipped.
+Two of CI's jobs were red on the commit 2.29.0 was tagged from, so that release never built
+its image and the GitHub Release was made from a red tree: the lint job's `pyright` ratchet
+and the "one file per process" step, which ran a bash loop under PowerShell on Windows. This
+patch release fixes both — and with it, the Studio's Qt code gets the test coverage the rest
+of the engine already had, which is what most of this release is. The engine itself is
+byte-for-byte the one 2.29.0 shipped.
+
+- **The Studio's tests, at last measured**: `auralite/studio/qt` runs with a real window,
+  every tab, the wizard, the dialogs and the shared widgets — 15 suites, **469 tests in 90
+  seconds** offscreen, and the job that runs them on `ubuntu-latest` is **550 passed in
+  2:29**. The coverage job reports `auralite/studio/qt` at **96 %** (7332 statements, 265
+  missed) and `studio/hardware.py` at **99 %**, against 85 % and 65 % on the code before
+  this work; the repository as a whole **90 %** (43967 statements, 3976 missed), up from 88 %
+  when 2.29.0's README was written. Worst modules left: `tab_model.py` 91 %, `tab_log.py`
+  93 %, `window.py` 92 %. `hardware.py` is the bigger story: only its Linux branch had ever
+  run in CI. The Windows `ctypes` calls (the 2.21.2 "RAM: 0.0 GB" bug), the macOS `sysctl`
+  answers and the CUDA checks now run on fake `/proc` files, fake DLLs and a fake `torch` —
+  so what a Windows or a Mac user is shown is checked on Linux too.
 
 - **`lint`**: `pyright` was at 256 against a ratchet of 251. The five new errors were all in
   this release's own files, where `AudioTTSEngine.model` and `.vocab` are `Optional` and the
@@ -15,17 +31,15 @@ went with it — the engine itself is byte-for-byte the one 2.29.0 shipped.
   `safetensors`/`transformers`/`PySide6`, which that job does not install and which
   `optional-deps`, `integrations` and `studio` do. The step names `shell: bash` and skips
   those six by name.
-- **The Studio's Qt code is tested**: `auralite/studio/qt` measured **96 %** (7332
-  statements, 265 missed) and `studio/hardware.py` **99 %**, against 85 % and 65 % on the code
-  before this work; the repository as a whole **91 %** (43967 statements, 3793 missed) from
-  89 %. Fifteen new suites in the `studio` CI job — Audio, Train, Bench, Images, Generate,
-  Evaluate, Fine-tune, Chat, Export, Library/Log, Quantize, the shared widgets, the hardware —
-  `tests/test_studio_*.py`, 469 tests in 90 seconds offscreen (549 with the suites that were
-  already there — of every test this release's own `studio` job runs). Worst modules left: `tab_model.py` 91 %, `tab_log.py` 93 %, `window.py`
-  92 %. `hardware.py` is the bigger story: only its Linux branch had ever run in CI. The
-  Windows `ctypes` calls (the 2.21.2 "RAM: 0.0 GB" bug), the macOS `sysctl` answers and the
-  CUDA checks now run on fake `/proc` files, fake DLLs and a fake `torch` — so what a Windows
-  or a Mac user is shown is checked on Linux too.
+- **`studio` on `windows-latest`**: the step that runs the Studio's suites had the same
+  `pwsh`-against-backslash-continuations problem as the per-file step above, one job over —
+  `The term '-q' is not recognized as a name of a cmdlet`, pytest never started, and the job
+  failed. It names `shell: bash` now too (checked by running the step's own `run:` under
+  `bash -n`). `test_studio_hf_real.py` also left that job's list: with
+  `AURALITE_REQUIRE_INTEGRATIONS=1` its `require("transformers")` refuses to skip and fails
+  collection in a job that installs only `[test,studio]`; it runs in `optional-deps` and
+  `integrations`, which install transformers. On `ubuntu-latest` the same list is
+  **550 passed in 2:29**.
 - With that, `AuraLite CI` is green on the commit this tag points at, and the tag follows the
   usual rule: a `v*` tag on a green `main` is what runs the release.
 
