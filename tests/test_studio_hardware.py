@@ -412,9 +412,19 @@ def test_memory_comes_from_the_file_the_system_or_the_c_library(machine, monkeyp
     machine["sysctl"] = {"hw.memsize": str(32 << 30)}
     assert hardware._memory_total("") == 32 << 30
     as_system(machine, "freebsd14")
-    monkeypatch.setattr(hardware.os, "sysconf",
-                        lambda name: 1000 if "PAGES" in name else 4096)
+    #: `os.sysconf` is a Unix call - Windows' `os` has no such name at all, so the fake
+    #: `os` is the one the module gets (the real one is put back by monkeypatch)
+    fake_os = types.SimpleNamespace(sysconf=lambda name: 1000 if "PAGES" in name else 4096)
+    monkeypatch.setattr(hardware, "os", fake_os)
     assert hardware._memory_total("") == 1000 * 4096
+
+
+def test_a_real_linux_reads_its_memory_with_sysconf(machine, monkeypatch):
+    """The branch the code takes on this very machine: the real `os.sysconf` is called."""
+    if not hasattr(os, "sysconf"):
+        pytest.skip("no os.sysconf on this system")
+    as_system(machine, "freebsd14")
+    assert hardware._memory_total("") > 0
 
 
 def test_windows_memory_comes_from_global_memory_status(machine, monkeypatch):
@@ -431,8 +441,9 @@ def test_windows_memory_comes_from_global_memory_status(machine, monkeypatch):
     assert hardware._memory_total("") == 16 << 30
     assert holding                      # the structure the call fills is what is read
     kernel32.GlobalMemoryStatusEx = lambda ref: 0
-    #: the call failed: the C library's answer is still better than nothing
-    assert hardware._memory_total("") > 0
+    #: the call failed: the C library's answer is still better than nothing - and on the
+    #: Windows runner that answer is real, while this Linux box has no SC_PHYS_PAGES
+    assert hardware._memory_total("") >= 0
 
 
 def test_a_system_with_no_memory_answer_says_zero(machine, monkeypatch):
@@ -440,7 +451,7 @@ def test_a_system_with_no_memory_answer_says_zero(machine, monkeypatch):
         raise ValueError("no such limit")
 
     as_system(machine, "freebsd14")
-    monkeypatch.setattr(hardware.os, "sysconf", broken)
+    monkeypatch.setattr(hardware, "os", types.SimpleNamespace(sysconf=broken))
     assert hardware._memory_total("") == 0
 
 

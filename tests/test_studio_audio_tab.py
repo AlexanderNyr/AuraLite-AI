@@ -396,10 +396,15 @@ def test_the_speak_row_is_read_even_without_a_model(clean):
 
 def test_play_opens_the_file_in_a_player(spoken, dialogs, monkeypatch):
     from PySide6.QtGui import QDesktopServices
+
+    def same(a: str, b: str) -> bool:
+        # Qt spells a Windows path with forward slashes: C:/Users/... against C:\\Users\\...
+        return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
     opened = []
     monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url) or True)
     spoken.play()
-    assert opened and opened[0].toLocalFile() == spoken.last_wav
+    assert opened and same(opened[0].toLocalFile(), spoken.last_wav)
     monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: False)
     spoken.play()
     assert dialogs["error"]                              # and a refused player is a message

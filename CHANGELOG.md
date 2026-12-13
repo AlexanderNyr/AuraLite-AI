@@ -1,3 +1,40 @@
+# 🔧 v2.29.2 — The Windows legs come back
+
+2.29.1 fixed the two jobs that were red on 2.29.0's tree, and the next run turned up three
+more things that only a Windows runner shows. None of them was an engine bug: the engine is
+still byte-for-byte 2.29.0's, and every change below is in `tests/` or in `ci.yml`.
+
+- **`studio (windows-latest)` — `5 failed, 545 passed`**: the Qt tests compared paths as
+  strings, and Qt spells a Windows path with forward slashes (`C:/Users/RUNNER~1/...`) where
+  `pathlib` gives backslashes, so `QUrl.toLocalFile() == str(path)` — and `os.path` equality
+  in the common tests — failed on Windows and passed everywhere else. They now compare
+  `os.path.normcase(os.path.normpath(...))` on both sides (`test_studio_common.py`'s new
+  `same_path`, `test_studio_audio_tab.py`). Three `test_studio_hardware.py` tests called
+  `monkeypatch.setattr(hardware.os, "sysconf", ...)`, which raises `AttributeError:
+  <module 'os' (frozen)> has no attribute 'sysconf'` on Windows — `os.sysconf` is POSIX-only,
+  so the fake has to be a fake `os` module (`types.SimpleNamespace(sysconf=...)`) rather than
+  the real one; the Linux branch gets a test of its own that skips where there is no
+  `sysconf`, and the failed-`GlobalMemoryStatusEx` fallback now asserts `>= 0` instead of
+  `> 0`, because 0 is what "the call failed" honestly reads as.
+- **`tests (windows-latest, 3.11)` — cancelled at exactly 30 minutes**: the leg was at
+  29–30 minutes in the previous run too, so this was a limit, not a hang: setup alone costs
+  ~5 minutes when torch is built from source on that runner. `timeout-minutes` is **60** for
+  the `tests` job (a hang still fails the leg, and each file in the "one file per process"
+  step keeps its own 300 s limit, so a stuck file is still named in 5 minutes).
+- **`tests`, "one file per process"**: `tests/test_cluster_v214.py` starts real worker
+  processes that hand a socket to `gloo`; on the Windows runner the first two handshakes took
+  longer than the file's 300 s, and the step reported the whole file as timed out with
+  `ClusterError: only 0 of 1 workers joined within 90 s`. That file is now excluded from the
+  per-file step (like the Studio files) and runs in the "Tests" step above, which has the
+  job's full budget. The two tests that wait on another process also carry
+  `@pytest.mark.timeout(300)` — but only where `pytest-timeout` is installed, so a minimal
+  environment still collects the file.
+- **`lint`**: now has room to spare — `pyright` reports **220** errors against a baseline of
+  251, and the step is green. The baseline is deliberately left at 251 here: lowering it is
+  one line, but the number has to come from a real `pyright` run, and this patch is written on
+  a machine too small to finish one. `python scripts/pyright_ratchet.py pyright.json
+  --update` in 2.30.0's commit takes it down.
+
 # 🔧 v2.29.1 — The Studio's tests caught up
 
 Two of CI's jobs were red on the commit 2.29.0 was tagged from, so that release never built

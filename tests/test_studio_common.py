@@ -174,6 +174,12 @@ def test_a_missing_package_says_what_it_needs():
     assert "pip install" in note or "Needs" in note
 
 
+def same_path(a: str, b: str) -> bool:
+    """Whether two spellings name one place: Qt hands a Windows path back with forward
+    slashes (`C:/Users/...`), Python builds it with backslashes (`C:\\Users\\...`)."""
+    return os.path.normcase(os.path.normpath(str(a))) == os.path.normcase(os.path.normpath(str(b)))
+
+
 def test_opening_a_path(qapp, monkeypatch, tmp_path):
     from auralite.studio.qt import common
     opened: list = []
@@ -182,11 +188,11 @@ def test_opening_a_path(qapp, monkeypatch, tmp_path):
     assert not common.open_path("")
     target = tmp_path / "a folder"
     assert common.open_path(str(target))
-    assert opened == [str(target)] and target.is_dir()      # made on the way
+    assert len(opened) == 1 and same_path(opened[0], target) and target.is_dir()  # made on the way
     file = tmp_path / "a file.txt"
     file.write_text("x", encoding="utf-8")
     assert common.open_path(str(file))
-    assert opened[-1] == str(tmp_path)                      # a file opens its folder
+    assert same_path(opened[-1], tmp_path)                  # a file opens its folder
 
 
 # ---------------------------------------------------------------- settings files

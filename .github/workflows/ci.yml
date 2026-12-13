@@ -57,8 +57,12 @@ jobs:
 
   tests:
     runs-on: ${{ matrix.os }}
-    # A leg takes 3-6 minutes; a hang fails after 30 instead of GitHub's 6 hours.
-    timeout-minutes: 30
+    # 2.29.1: the Windows leg builds torch from source on a slower machine and passed the old
+    # 30-minute limit while working (cancelled at 12:20:41 in run 3560736's parent, 29 min of
+    # tests plus ~5 min of setup). The limit exists to catch a hang, not to race a slow runner:
+    # 60 keeps that guarantee and leaves the Windows leg finishing time. The per-file step
+    # below keeps its own 300 s timeout, so a hanging *file* is still named in 5 minutes.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -107,6 +111,12 @@ jobs:
         # happened with a 1 GB machine). This leg runs every file with its own timeout and
         # writes which file did not finish; a failure here names it instead of the job.
         #
+        # 2.29.1: cluster tests are excluded too. They start real worker processes that talk
+        # over a local TCP port; on the Windows runner the first two handshakes took longer
+        # than the file's 5-minute timeout (gloo "failed to connect ... 10049"), which reported
+        # the whole file as timed out even though the tests pass when given room. They still
+        # run in the "Tests" step above, which has the job's full time budget.
+        #
         # 2.29.0: `shell: bash` is the step, not a wish. On the Windows leg the default shell
         # is PowerShell, which read `for f in ...` as a PowerShell loop and failed with a
         # ParserError before running a single test (2026-12-11). The file list holds only
@@ -127,7 +137,7 @@ jobs:
               tests/test_studio_window.py|tests/test_studio_export_tab.py|\
               tests/test_studio_widgets.py|tests/test_studio_common.py|\
               tests/test_studio_library_and_log.py|tests/test_studio_hardware.py|\
-              tests/test_studio_quantize_tab.py) continue ;;
+              tests/test_studio_quantize_tab.py|tests/test_cluster_v214.py) continue ;;
             esac
             timeout 300 python -m pytest -q --tb=line "$f" \
               || failed="$failed $f"

@@ -9,6 +9,7 @@ refuse workers that do not belong to the run.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import random
@@ -52,6 +53,24 @@ def _start_worker(port: int, *, once: bool = True, token: str | None = None) -> 
     env = dict(os.environ, AURALITE_NUM_THREADS="1", PYTHONIOENCODING="utf-8")
     return subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, env=env, encoding="utf-8")
+
+
+#: 2.29.1 CI: a test that waits on another process gets a limit of its own. Without one the
+#: only limit is the job's `timeout-minutes: 30`, and a test that overruns it is reported as
+#: "The operation was canceled" - no test name, no traceback. On Windows that happened once
+#: already. `pytest-timeout` comes with the `[test,timeouts]` extra and is simply used when it
+#: is installed; where it is not, the markers below mean nothing and the tests run as before.
+_timeouts_installed = importlib.util.find_spec("pytest_timeout") is not None
+
+
+def _cluster_timeout(seconds: float):
+    if _timeouts_installed:
+        return pytest.mark.timeout(seconds)
+
+    def unchanged(fn):                       # no plugin: the test is what it was
+        return fn
+    return unchanged
+
 
 
 def _finish(proc: subprocess.Popen, timeout: float = 180) -> str:
@@ -235,6 +254,7 @@ def test_three_computers_with_early_stopping_and_bpe():
     assert summary["stop_reason"] == "early_stopping"
 
 
+@_cluster_timeout(300)
 def test_a_worker_serves_one_run_after_another():
     port = _free_port()
     worker = _start_worker(port, once=False)
@@ -249,6 +269,7 @@ def test_a_worker_serves_one_run_after_another():
     assert out.count("Run finished") == 2, out
 
 
+@_cluster_timeout(300)
 def test_a_worker_of_another_version_is_refused(monkeypatch):
     real = cluster._versions
     monkeypatch.setattr(cluster, "_versions", lambda: {**real(), "auralite": "0.0.1"})
