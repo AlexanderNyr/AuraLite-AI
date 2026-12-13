@@ -119,7 +119,15 @@ jobs:
             case "$f" in
               tests/bench_generation.py|tests/test_gguf_real.py|tests/test_hf_real.py|\
               tests/test_hf_native_real.py|tests/test_hf_tokenizer_json_real.py|\
-              tests/test_studio_hf_real.py|tests/test_studio_qt.py) continue ;;
+              tests/test_studio_hf_real.py|tests/test_studio_qt.py|\
+              tests/test_studio_audio_tab.py|tests/test_studio_train_tab.py|\
+              tests/test_studio_bench_dialog.py|tests/test_studio_images_tab.py|\
+              tests/test_studio_generate_tab.py|tests/test_studio_evaluate_tab.py|\
+              tests/test_studio_finetune_tab.py|tests/test_studio_chat_tab.py|\
+              tests/test_studio_window.py|tests/test_studio_export_tab.py|\
+              tests/test_studio_widgets.py|tests/test_studio_common.py|\
+              tests/test_studio_library_and_log.py|tests/test_studio_hardware.py|\
+              tests/test_studio_quantize_tab.py) continue ;;
             esac
             timeout 300 python -m pytest -q --tb=line "$f" \
               || failed="$failed $f"
@@ -288,7 +296,16 @@ jobs:
       - name: AuraLite Studio suites
         run: |
           python -c "import PySide6; print('PySide6', PySide6.__version__)"
-          pytest tests/test_studio_qt.py tests/test_studio_core.py -q --tb=short -rs
+          pytest tests/test_studio_qt.py tests/test_studio_core.py \
+                 tests/test_studio_audio_tab.py tests/test_studio_train_tab.py \
+                 tests/test_studio_bench_dialog.py tests/test_studio_images_tab.py \
+                 tests/test_studio_generate_tab.py tests/test_studio_evaluate_tab.py \
+                 tests/test_studio_finetune_tab.py tests/test_studio_chat_tab.py \
+                 tests/test_studio_window.py tests/test_studio_export_tab.py \
+                 tests/test_studio_widgets.py tests/test_studio_common.py \
+                 tests/test_studio_library_and_log.py tests/test_studio_hardware.py \
+                 tests/test_studio_quantize_tab.py \
+                 -q --tb=short -rs
       - name: AuraLite Studio starts the way a user starts it
         # 2.19.1: a fresh process goes through the app's own start - main(), the C++
         # runtime it loads first on Windows, the Qt check, then the window and PyTorch -

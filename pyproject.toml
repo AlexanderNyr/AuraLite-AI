@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auralite-ai"
-version = "2.29.0"
+version = "2.29.1"
 description = "Train, fine-tune and run language models on your own PC: native engine, QLoRA, GGUF and Hugging Face export, a desktop app (AuraLite Studio) and an OpenAI-compatible server"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -156,6 +156,7 @@ timeout = 900
 faulthandler_timeout = 600
 markers = [
     "integration: requires optional dependencies (onnx, transformers, lm_eval, llama-cpp-python)",
+    "studio: drives the Studio's Qt window (needs the `studio` extra; the CI `studio` job runs it)",
 ]
 
 [tool.coverage.run]

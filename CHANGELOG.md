@@ -1,3 +1,34 @@
+# 🔧 v2.29.1 — The Studio's tests caught up
+
+This patch release carries that fix, and the test work that
+went with it — the engine itself is byte-for-byte the one 2.29.0 shipped.
+
+- **`lint`**: `pyright` was at 256 against a ratchet of 251. The five new errors were all in
+  this release's own files, where `AudioTTSEngine.model` and `.vocab` are `Optional` and the
+  new code read them as if they were not. `train()` keeps the model it trains in a local
+  `net`, `_need_model()` states the model-and-vocabulary precondition once, and the 2.29 and
+  parity tests assert the values they were already assuming. `test_release.py` lost five
+  older ones the same way. All four files are at zero; the baseline stays at 251.
+- **`tests`, "one file per process"**: the step ran a bash `for` loop under **PowerShell** on
+  `windows-latest` (`ParserError: Missing opening '(' after keyword 'for'`), and its 300 s
+  per-file limit counted six files as failures that had only skipped their tests — they need
+  `safetensors`/`transformers`/`PySide6`, which that job does not install and which
+  `optional-deps`, `integrations` and `studio` do. The step names `shell: bash` and skips
+  those six by name.
+- **The Studio's Qt code is tested**: `auralite/studio/qt` measured **96 %** (7332
+  statements, 265 missed) and `studio/hardware.py` **99 %**, against 85 % and 65 % on the code
+  before this work; the repository as a whole **91 %** (43967 statements, 3793 missed) from
+  89 %. Fifteen new suites in the `studio` CI job — Audio, Train, Bench, Images, Generate,
+  Evaluate, Fine-tune, Chat, Export, Library/Log, Quantize, the shared widgets, the hardware —
+  `tests/test_studio_*.py`, 469 tests in 90 seconds offscreen (549 with the suites that were
+  already there — of every test this release's own `studio` job runs). Worst modules left: `tab_model.py` 91 %, `tab_log.py` 93 %, `window.py`
+  92 %. `hardware.py` is the bigger story: only its Linux branch had ever run in CI. The
+  Windows `ctypes` calls (the 2.21.2 "RAM: 0.0 GB" bug), the macOS `sysctl` answers and the
+  CUDA checks now run on fake `/proc` files, fake DLLs and a fake `torch` — so what a Windows
+  or a Mac user is shown is checked on Linux too.
+- With that, `AuraLite CI` is green on the commit this tag points at, and the tag follows the
+  usual rule: a `v*` tag on a green `main` is what runs the release.
+
 # 🎙️ v2.29.0 — the voice learns the text it is given: conversion, long texts, a cache and a room
 
 The text-to-speech trainer of 2.28 spoke one language well: lower-case letters that map to
