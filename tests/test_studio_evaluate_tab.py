@@ -299,3 +299,18 @@ def test_a_save_with_nothing_to_save_does_nothing(tab, dialogs):
     tab.save("chat")
     tab.save("bench")
     assert not dialogs["error"]
+
+
+def test_chat_evaluation_returns_when_the_studio_is_already_busy(tab, held_out, monkeypatch):
+    tab.dialogs.setText(str(held_out))
+    monkeypatch.setattr(tab.studio, "begin", lambda *_args, **_kwargs: False)
+    tab.evaluate_chat()
+    assert tab.job is None
+
+
+def test_benchmarks_return_when_the_studio_is_already_busy(tab, monkeypatch):
+    tab.tasks.setText("arc_easy")
+    monkeypatch.setattr(type(tab), "lm_eval_note", lambda self: "")
+    monkeypatch.setattr(tab.studio, "begin", lambda *_args, **_kwargs: False)
+    tab.run_benchmarks()
+    assert tab.job is None

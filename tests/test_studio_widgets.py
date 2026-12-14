@@ -114,6 +114,28 @@ def test_the_insight_view_shows_nothing_bars_or_a_heatmap(qapp):
     assert view.mode == "" and view.matrix is None and painted(view)
 
 
+def test_heatmap_skips_labels_that_would_overlap(qapp):
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QColor, QImage, QPainter
+    from auralite.studio.qt.widgets import InsightView
+
+    view = InsightView()
+    view.show_heatmap([[0.2, 0.8, 0.1], [0.4, 0.2, 0.9], [0.1, 0.3, 0.6]],
+                      ["first label", "second label", "third label"])
+    image = QImage(40, 40, QImage.Format.Format_ARGB32)
+    painter = QPainter(image)
+    view._paint_heatmap(painter, QRectF(0, 0, 30, 30), QColor("black"))
+    painter.end()
+    assert not painter.isActive()
+
+    # A label count that differs from the matrix columns omits both axes.
+    view.show_heatmap([[0.4, 0.6], [0.1, 0.9]], ["one label"])
+    painter = QPainter(image)
+    view._paint_heatmap(painter, QRectF(0, 0, 30, 30), QColor("black"))
+    painter.end()
+    assert not painter.isActive()
+
+
 # ---------------------------------------------------------------- the run panel
 
 def test_the_run_panel_follows_a_run(qapp):

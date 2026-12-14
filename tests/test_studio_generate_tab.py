@@ -207,9 +207,21 @@ def test_a_batch_writes_every_prompt_into_its_own_block(tab):
 
 def test_a_batch_of_nothing_but_blank_lines_is_a_message(tab, dialogs):
     tab.batch.setChecked(True)
-    tab.prompt.setPlainText("\n \n")
+    tab.prompt.setPlainText("\n  \n")
     tab.generate()
     assert dialogs["error"]
+
+
+def test_generation_tolerates_an_engine_without_context_window_support(tab, monkeypatch):
+    tab.prompt.setPlainText("a short prompt")
+
+    def unsupported(*_args, **_kwargs):
+        raise RuntimeError("older engine API")
+
+    monkeypatch.setattr(tab.studio.engine, "set_context_window", unsupported)
+    monkeypatch.setattr(tab.studio, "begin", lambda *_args, **_kwargs: False)
+    tab.generate()
+    assert tab.job is None
 
 
 def test_the_thinking_mode_writes_a_draft_and_an_answer(tab):
@@ -327,4 +339,16 @@ def test_a_cancelled_save_keeps_the_text(tab, dialogs):
 def test_stop_with_nothing_running_does_nothing(tab):
     tab.job = None
     tab.stop()
+    assert tab.job is None
+
+
+def test_generation_tolerates_an_engine_without_context_window_support(tab, monkeypatch):
+    tab.prompt.setPlainText("a short prompt")
+
+    def unsupported(*_args, **_kwargs):
+        raise RuntimeError("older engine API")
+
+    monkeypatch.setattr(tab.studio.engine, "set_context_window", unsupported)
+    monkeypatch.setattr(tab.studio, "begin", lambda *_args, **_kwargs: False)
+    tab.generate()
     assert tab.job is None

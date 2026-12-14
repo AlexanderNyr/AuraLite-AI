@@ -142,3 +142,28 @@ def test_a_choice_that_cannot_run_says_why():
     problem = check_choice(BenchChoice(seconds=60.0, finetune="/nonexistent/model.pt",
                                        method="lora"))
     assert problem and "model" in problem.lower()
+
+
+def test_dialog_acceptance_and_cancellation_paths(monkeypatch):
+    from auralite.studio.qt import bench_dialog
+    from auralite.studio.benchchoice import BenchChoice
+
+    monkeypatch.setattr(bench_dialog, "DIALOGS", {})
+    choice = BenchChoice(seconds=45.0)
+
+    class Dialog:
+        def __init__(self, result):
+            self.result = result
+
+        def exec(self):
+            return self.result
+
+        def choice(self):
+            return choice
+
+    monkeypatch.setattr(bench_dialog, "BenchDialog",
+                        lambda *_args: Dialog(bench_dialog.QDialog.DialogCode.Rejected))
+    assert bench_dialog.choose_benchmark(start=choice) is None
+    monkeypatch.setattr(bench_dialog, "BenchDialog",
+                        lambda *_args: Dialog(bench_dialog.QDialog.DialogCode.Accepted))
+    assert bench_dialog.choose_benchmark(start=choice) == choice
