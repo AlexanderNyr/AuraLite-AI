@@ -3120,7 +3120,7 @@ def _bytes_text(n: float) -> str:
         if abs(n) < 1024 or unit == "GB":
             return f"{n:,.0f} {unit}" if unit == "B" else f"{n:,.1f} {unit}"
         n /= 1024.0
-    return f"{n:,.1f} GB"
+    return f"{n:,.1f} GB"  # pragma: no cover - unreachable: the loop returns at GB
 
 
 def _run_dict(run: Any) -> dict:

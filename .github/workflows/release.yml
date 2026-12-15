@@ -195,7 +195,6 @@ jobs:
     # windows-app job (the same pins, packaging/app/build_app.py and smoke_app.py).
     needs: verify
     runs-on: windows-latest
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:

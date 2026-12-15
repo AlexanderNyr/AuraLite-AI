@@ -878,7 +878,7 @@ def test_ci_coverage_measures_the_studios_qt_code():
     assert job["env"]["QT_QPA_PLATFORM"] == "offscreen"
     runs = _runs(job)
     assert "'.[test,studio]'" in runs and "libxkbcommon0" in runs
-    assert "--cov-fail-under=85" in runs
+    assert "--cov-fail-under=100" in runs
 
 
 def test_the_release_attaches_the_windows_app_without_waiting_for_it():

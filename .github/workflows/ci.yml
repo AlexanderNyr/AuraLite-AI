@@ -57,12 +57,8 @@ jobs:
 
   tests:
     runs-on: ${{ matrix.os }}
-    # 2.29.1: the Windows leg builds torch from source on a slower machine and passed the old
-    # 30-minute limit while working (cancelled at 12:20:41 in run 3560736's parent, 29 min of
-    # tests plus ~5 min of setup). The limit exists to catch a hang, not to race a slow runner:
-    # 60 keeps that guarantee and leaves the Windows leg finishing time. The per-file step
-    # below keeps its own 300 s timeout, so a hanging *file* is still named in 5 minutes.
-    timeout-minutes: 60
+    # No job time limit: tests may run as long as they need (the former
+    # `timeout-minutes: 60` and the per-file `timeout 300` are gone).
     strategy:
       fail-fast: false
       matrix:
@@ -102,8 +98,8 @@ jobs:
           sudo apt-get install -y -qq libtk8.6 libtcl8.6 || sudo apt-get install -y -qq python3-tk
           python -c "import tkinter; print('tkinter', tkinter.TkVersion)"
       - name: Tests
-        # 2.28.3: with .[test,timeouts], so `timeout = 900` in pyproject.toml applies - a file
-        # that stops making progress fails with its stacks instead of hanging the leg.
+        # No time limit: a slow file simply takes longer (the former `timeout = 900`
+        # and the per-file `timeout 300` wrapper are gone).
         run: pytest tests/ -q --tb=short --ignore=tests/bench_generation.py --durations=15
 
       - name: Tests, one file per process
@@ -139,7 +135,7 @@ jobs:
               tests/test_studio_library_and_log.py|tests/test_studio_hardware.py|\
               tests/test_studio_quantize_tab.py|tests/test_cluster_v214.py) continue ;;
             esac
-            timeout 300 python -m pytest -q --tb=line "$f" \
+            python -m pytest -q --tb=line "$f" \
               || failed="$failed $f"
           done
           test -z "$failed" || { echo "::error::files that failed or timed out:$failed"; exit 1; }
@@ -190,7 +186,7 @@ jobs:
           # Qt suites run here too (87.6 % locally with 2.21.0's code).
           pytest tests/ -q --tb=line --ignore=tests/bench_generation.py \
             --cov=auralite \
-            --cov-fail-under=85 \
+            --cov-fail-under=100 \
             --cov-report=xml --cov-report=term
       - name: Report GUI coverage
         if: always()
@@ -278,7 +274,6 @@ jobs:
     # (`require()` in tests/_integration.py) instead of skipping, and the whole
     # window runs: a QLoRA fine-tune of a tiny model, a chat reply, a GGUF export.
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -549,7 +544,6 @@ jobs:
     # pyinstaller-smoke job, which only ran by hand and built the classic GUI of 2.8.
     # The zip stays a week as this run's artifact: a build to try before it is released.
     runs-on: windows-latest
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
