@@ -1,3 +1,162 @@
+# 🎙️ v2.30.0 — the voice gets a real vocoder, a prosody, its data in order, its voices
+
+The first of the planned audio improvements (more to land under 2.30.x): the waveform behind
+the voice model's spectrogram no longer has to come from Griffin-Lim, the model learns *how*
+texts are said, a text is spoken with its punctuation pauses, the training data comes
+in more formats, cleaned and augmented - and one checkpoint holds every voice of the
+folder, adaptable to new styles with LoRA.
+
+- **A learned vocoder (`vocoder: "neural"`).** `auralite/audio_vocoder.py`: a small
+  convolutional net (a HiFi-GAN with the transposed convolutions and the adversarial training
+  left out) that turns a log-mel into `frames * hop` samples - linear interpolation and one
+  convolution per upsampling stage (the factors multiply to `hop` exactly), parallel branches
+  of dilated residual convolutions at different dilation ranges, a final `tanh`. It is fitted
+  on the **same clips** as the voice model, as the last stage of the run, with no pretrained
+  weights and no extra packages, and it travels inside the checkpoint (`checkpoint_version: 3`,
+  `.pt` and `.safetensors` alike; v1 and v2 files load and speak exactly as before). This is
+  where the "metallic" ring of Griffin-Lim goes away - a learned vocoder knows what speech at
+  this sample rate sounds like instead of guessing the phase.
+- **The loss that trains it.** `audio_dsp.multi_resolution_stft_loss`: spectral convergence
+  plus log-magnitude L1 at three window sizes - one resolution can look almost identical while
+  another hears the difference. One differentiable scalar for any waveform-to-waveform model.
+- **Fast Griffin-Lim (`griffin_momentum`).** The cheap middle ground: every iteration
+  extrapolates past its estimate by `momentum` times the change since the previous one
+  (Perraudin & Balazs, 2017). 0.0 is the plain algorithm of 2.28-2.29, unchanged.
+- **Prosody: pitch & energy heads (`prosody`, on by default).** The FastSpeech2 variance
+  adaptor, reduced to the two numbers an utterance-level control needs: two heads on the
+  mean-pooled encoder output predict the clip's pitch (the mean voiced F0 as `log2` of its
+  ratio to 100 Hz, from a from-scratch autocorrelation pitch track - `audio_dsp.frame_f0`,
+  parabolic peak refinement, voiced/unvoiced rules and all) and its energy (the log RMS),
+  and the decoder is conditioned on the two scalars through learned embeddings. The two L1
+  terms join the loss at `f0_weight` / `energy_weight`; `--no-prosody` (or `prosody:
+  false`) trains the 2.28 model exactly. At speaking time `--pitch` / `--energy` are
+  multipliers on the predicted scalars (1.0 = as trained) - raise the voice, soften its
+  loudness, per `audio-generate`, per text in `--texts`, per call in `generate()`.
+  A checkpoint's prosody travels by its weights alone: one without them loads into a
+  model without them and speaks as it always did.
+- **Pauses at punctuation (`pauses`).** A text is spoken clause by clause
+  (`audio_engine.pause_segments`): where a comma, a semicolon, a colon or a dash stood, a
+  short silence goes in (the gaps of `CLAUSE_PAUSES`, `pauses` times the natural size) -
+  the pauses a small model tends to run through. Sentence marks are left to the voice
+  model, which makes those pauses itself. `--pauses 0` speaks every piece in one breath,
+  as in 2.29.
+- **FLAC, Ogg and MP3 clips (`[audio]` extra).** A training folder may mix WAV with FLAC,
+  Ogg and MP3 (2.30): `audio_dsp.read_audio` is the one door - WAV through the standard
+  library as ever, the rest through the optional `soundfile` package (`pip install
+  "auralite-ai[audio]"`), mono-mixed and resampled on the way in. A missing package names
+  the extra in its error. The vocoder trains on exactly the same cleaned clip.
+- **Cleaned clips (`trim_silence_db`, `loudness_dbfs`).** Before a clip becomes a
+  spectrogram it is trimmed (the silence below the dBFS level cut, a 20 ms margin kept)
+  and levelled (every clip to one RMS, never clipping) - `audio_dsp.clean_clip`, applied
+  before the clip cache, whose identity includes the settings.
+- **Three batch augmentations.** `gain_prob` / `gain_db` (a random gain, a constant shift
+  of the log-mel), `pitch_aug_prob` / `pitch_aug_bins` (a shift along the mel bands - a
+  resampling pitch shift moves the whole spectrum - with the prosody target corrected by
+  the frequency ratio) and `specaug_prob` / `specaug_masks` / `specaug_time` /
+  `specaug_freq` (SpecAugment, Park et al., 2019: frame and band masks at the clip's
+  mean). Each at its own probability, on the real frames only; all 0 = the runs of 2.29.
+  The synthetic room stays a separate augmentation.
+- **Settings, CLI and reports.** `vocoder` (`griffin` | `neural`), `vocoder_epochs`,
+  `vocoder_lr`, `vocoder_channels`, `vocoder_batch_size`, `griffin_momentum`, `prosody`,
+  `f0_weight`, `energy_weight` in `--params`; `auralite audio-train --vocoder neural
+  --no-prosody`; `audio-generate --pitch/--energy/--pauses`; `audio-info` says which
+  vocoder a checkpoint speaks with (and how many parameters it adds) and whether it has
+  prosody; the training summary carries the vocoder's loss history. A run stopped by
+  Ctrl+C keeps the voice and skips the vocoder stage; a continued run keeps training the
+  vocoder it loaded and never loses its prosody (the capability is architecture). Both
+  interfaces get all of it on their Audio tab (the forms build from `audiogen.FIELDS`),
+  in English and Russian (28 new catalogue strings).
+
+- **The OpenAI-compatible server speaks (`/v1/audio/speech`).**
+  `AURALITE_AUDIO_MODEL=<voice.pt> auralite serve` answers OpenAI's Audio API: the
+  request `{model, input, voice, speed, response_format}` comes back as WAV bytes (or
+  raw s16le PCM) at the model's rate, with the server's auth, rate limits, queue and
+  `auralite_audio_seconds_generated_total` metric around it. `voice` is accepted and
+  ignored (a checkpoint is one voice), `speed` runs 0.25-4.0, and `AURALITE_CPU_INT8=1`
+  quantizes the voice at load.
+- **Every voice run in the run library (`auralite runs`).** `audio-train` records its
+  curve, settings and result like `auralite train` does (`method: tts`): the loss of
+  every epoch in `metrics.jsonl`, the stopped runs' checkpoint as the point they
+  continue from, `--no-record` / `AURALITE_NO_RUNS=1` / `--run-name` behave as for
+  text runs.
+- **`.pt2` export of a voice.** `auralite export --model voice.pt --format pt2` writes
+  the mel model as a `torch.export` program (dynamic batch and length, config and
+  characters in the file's metadata, `max_frames` documented) and, when the run learned
+  its vocoder, `voice.vocoder.pt2` (`mel -> wav`) beside it. `is_audio_checkpoint()`
+  routes a voice checkpoint to the audio exporter, and `load_audio_pt2()` reads the
+  programs back.
+- **The agent speaks (`speak`).** `auralite.agent.set_voice_engine(engine)` registers a
+  voice and the tool-calling agent writes WAV answers; without a voice the tool says so.
+- **Dynamic INT8 for the voice.** `AudioTTSEngine.quantize_int8()` runs the text
+  engine's dynamic INT8 backend over the mel model (inference-only; save before
+  quantizing). The stock PyTorch MHA fastpath reads linear weights as attributes and a
+  quantized layer has none - quantizing turns the fastpath off, with a comment.
+
+- **One checkpoint, every voice (`speakers`).** The sub-folders of the training folder
+  name the speakers (`clips/alice/001.wav` is speaker `"alice"`), the speaker's embedding
+  joins the characters at the encoder's input, and `generate(..., speaker="alice")` /
+  `audio-generate --speaker alice` / the server's `voice` field choose the voice. A
+  `speakers` setting keeps only the voices it names (one voice of many); the list
+  travels in the checkpoint, and the files of 2.29 speak alone and refuse names.
+- **LoRA for voices (`--lora`).** A few clips adapt a frozen voice - a speaker's style,
+  a domain, a fix: low-rank adapters over the attention output projections and the
+  feed-forward linears (`targets` also takes `head`), the base frozen, the adapter a
+  fraction of its size. `--save-adapter` saves it alone (`load_adapter` puts it back on
+  its base - the characters must match), `--merge-lora` folds it into the voice (the
+  merged checkpoint loads as an ordinary model), `audio-generate --adapter` speaks
+  through it, and a LoRA checkpoint carries its adapters with their config.
+
+- **The ear's numbers (`f0_metrics`, `audio-compare`).** The pitch beside the timbre:
+  `audio-eval --audio-quality` reports the **F0 error** in semitones (the RMS of the
+  from-scratch pitch track's deviation over the frames where both are voiced), the
+  **V/UV error** (the share of frames where the two disagree on what is voiced) and the
+  **contour correlation** - `audio_dsp.f0_metrics`, on sine waves and chirps where the
+  answer is known. And `auralite audio-compare --models a.pt b.pt --audio folder/` speaks
+  one folder with every checkpoint and prints one row per model (mel L1, length, LSD,
+  SNR, F0, V/UV, clips; `--json` too) - the way to pick a checkpoint with numbers.
+- **Streaming synthesis (`generate_streaming`, `--stream`).** The speech arrives piece by
+  piece: every step of the iterator returns the next clause's audio (or a join's silence)
+  as soon as it is ready, so a player can start while the rest is still generating -
+  `audio-generate --stream` writes the WAV piece by piece as the voice speaks. The pieces
+  join to what `generate` returns, minus its final levelling.
+
+- **The other half listens: a recognizer from scratch (`asr-train`).**
+  `auralite/asr_engine.py` trains **ASR** on the same folder format and mel front-end -
+  a transformer encoder over the spectrogram with **CTC loss** (Graves et al., 2006),
+  greedy decode, no alignment and no pretrained weights. `asr-transcribe` writes down
+  one clip, `asr-eval` measures **WER** and **CER** (the Levenshtein distance of the
+  transcript over words and characters) with the exact-match share; `word_error_rate` /
+  `char_error_rate` are the library form. The checkpoints are `.pt` / `.safetensors`
+  like every other model, and the runs go into the library (`method: asr`).
+- **The listener measures the voice (`audio-eval --asr`).** A recognizer listens to
+  every clip the voice speaks and reports `audio_wer` - the intelligibility through a
+  listener's ears, not the spectrogram: two voices can tie on mel L1 and differ on what
+  a listener gets. That closes the loop of the audio system: text -> voice -> text.
+
+Tests: `tests/test_audio_vocoder.py` (21 checks - the loss, Fast Griffin-Lim, the net's
+exact output length for every supported hop, the training loop's stop and skip paths, both
+checkpoint kinds, the refused corrupt checkpoint, the settings' validation and the CLI),
+`tests/test_audio_prosody.py` (18 checks - the pause table and its scale, the pitch
+track against a sine wave and noise, the heads' conditioning, the two settings roundtrips
+through a checkpoint and a continued run, the loss weights, the shared form and the CLI)
+and `tests/test_audio_data.py` (14 checks - the formats through `read_audio`, the silence
+trim and the loudness levelling measured on sine waves, the three augmentations on the
+mel they change, the cache identity, a mixed-format folder, the settings' validation and
+the CLI), plus `tests/test_server_audio.py` (9 - the endpoint's WAV and PCM, its refusals,
+its 404/500, its key and its metrics), `tests/test_audio_runs.py` (4 - the library entry,
+its curve, the finetune kind and the two silences), `tests/test_audio_export.py` (6 -
+the programs at other shapes, the vocoder beside it, the static export, the routing and
+the CLI) and `tests/test_audio_integrations.py` (5 - the speak tool and INT8), plus
+`tests/test_audio_adapt.py` (11 - the speakers' folder layout, the voices through a
+checkpoint and a filter, an adapter's size and its frozen base, the adapter alone and
+merged, the checkpoints without names, and the CLI's voices and adapters) and
+`tests/test_audio_metrics.py` (9 - the pitch numbers on sines and chirps, the voiced
+decision, the quality line, the two-voice comparison, the stream's pieces and the CLI)
+and `tests/test_asr.py` (11 - the WER/CER arithmetic, the CTC model and its falling
+loss, the checkpoints both ways, the CLI and the listener inside `audio-eval`).
+`docs/audio.md` documents each setting; the `optional-deps` job runs the new
+files.
+
 # 🔧 v2.29.2 — The Windows legs come back
 
 2.29.1 fixed the two jobs that were red on 2.29.0's tree, and the next run turned up three

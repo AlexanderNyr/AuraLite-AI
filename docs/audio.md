@@ -52,6 +52,32 @@ predicted mel spectrogram. The number of iterations (`griffin_iters`, default 48
 quality for speed; 32–64 is a reasonable range. Because Griffin-Lim has no learned
 parameters, the vocoder requires no training data and no extra training step.
 
+**A learned vocoder (2.30).** `vocoder: "neural"` replaces Griffin-Lim with a small
+convolutional net (`auralite/audio_vocoder.py`, a HiFi-GAN with transposed convolutions
+and adversarial training left out): the mel is raised to the waveform rate by one
+interpolation and convolution per stage, parallel branches of dilated residual
+convolutions see the features at different dilation ranges, and a `tanh` gives the
+samples. It is fitted on the **same clips** as the voice model, with the
+multi-resolution STFT loss (`audio_dsp.multi_resolution_stft_loss` - spectral
+convergence and log-magnitude L1 at three window sizes), needs no pretrained weights and
+no extra packages, and travels inside the checkpoint. This is where the "metallic" ring
+of Griffin-Lim goes away: a learned vocoder knows what speech at this sample rate sounds
+like instead of guessing the phase. `griffin_momentum` > 0 is the cheap middle ground
+(Fast Griffin-Lim: every iteration extrapolates past its estimate).
+
+**Prosody (2.30).** The voice model learns *how* the text is said, not only what: two
+small heads on the mean-pooled encoder output predict the utterance's **pitch** (the mean
+voiced F0 as `log2` of its ratio to 100 Hz, from a from-scratch autocorrelation pitch
+track in `audio_dsp.frame_f0`) and its **energy** (the log RMS), and the decoder is
+conditioned on the two scalars through learned embeddings - the FastSpeech2 variance
+adaptor reduced to the two numbers an utterance-level control needs. `f0_weight` and
+`energy_weight` weigh the two L1 terms of the loss (`prosody: false` trains the 2.28
+model exactly). At speaking time `pitch` and `energy` are multipliers on the predicted
+scalars: 1.2 raises the voice, 0.8 softens its loudness. And a text is spoken clause by
+clause: `pauses` puts a short silence where a comma, a semicolon, a colon or a dash stood
+(`audio_engine.pause_segments`, the gaps of `CLAUSE_PAUSES` scaled by `pauses`; 0.0 is
+the one-breath 2.29 behaviour) - the pauses a small model tends to run through.
+
 **Mel front-end** (`auralite.audio_dsp`). Clips are decoded to mono floating-point with
 the standard-library `wave` module (WAV files only); the STFT and the mel filterbank use
 plain PyTorch — no `torchaudio`. Clips longer than `max_seconds` are truncated; shorter
@@ -60,8 +86,11 @@ to roughly [−1, 2] before the model sees them (shift 5.0, scale 3.0).
 
 ## 2. Training data
 
-The engine expects a folder (searched recursively) of **WAV files** paired with
-transcripts. Three ways to supply transcripts, all supported together:
+The engine expects a folder (searched recursively) of **audio clips** paired with
+transcripts. A PCM **WAV** is read with the standard library; **FLAC**, **Ogg** and
+**MP3** clips join in through the optional `soundfile` package (`pip install
+"auralite-ai[audio]"`, 2.30) - `audio_dsp.read_audio` is the one door, and a folder may
+mix the formats freely. Three ways to supply transcripts, all supported together:
 
 * **`metadata.csv` or `metadata.txt`** in any sub-folder. Each line is
   `clip_name|transcript` (the extension of `clip_name` may be omitted). Three-column
@@ -71,6 +100,43 @@ transcripts. Three ways to supply transcripts, all supported together:
 
 Clips without a transcript are silently skipped. The engine logs how many pairs were
 found before building the vocabulary.
+
+Before a clip becomes a spectrogram it is **cleaned** (2.30, `audio_dsp.clean_clip`):
+`trim_silence_db` cuts the leading and trailing silence below that dBFS level (with a
+20 ms margin kept), and `loudness_dbfs` levels every clip to that RMS without ever
+clipping (a clip whose peak would pass 0.99 is scaled to the peak instead). Both default
+to 0.0 = the clip stays as it is. The cleaning happens before the clip cache, and its
+settings are part of the cache's identity.
+
+Three **batch augmentations** (2.30) shape the training batches, each behind its own
+probability (all 0 = the runs of 2.29), on the real frames of a clip only:
+
+* `gain_prob` / `gain_db` - a random gain in ±`gain_db` dB (a constant shift of the
+  log-mel);
+* `pitch_aug_prob` / `pitch_aug_bins` - a shift along the mel bands (a resampling pitch
+  shift moves the whole spectrum), with the clip's prosody target corrected by the
+  frequency ratio the shift is worth;
+* `specaug_prob` / `specaug_masks` / `specaug_time` / `specaug_freq` - SpecAugment
+  (Park et al., 2019): random frame and band masks filled with the clip's own mean.
+
+The synthetic room of `augment_prob` + `rt60_seconds` (§ 5) stays a separate, fourth
+augmentation.
+
+**Speakers (2.30).** The sub-folders of the training folder name the voices:
+`clips/alice/001.wav` is speaker `"alice"`, a clip in the root is `"default"`
+(`audio_engine.scan_audio_folder_ex`). The run's speaker list travels in the checkpoint,
+the speaker's embedding joins the characters at the encoder's input, and
+`generate(..., speaker="alice")` (or `audio-generate --speaker alice`) chooses the voice.
+A `speakers` setting keeps only the voices it names (one voice of many); a checkpoint of
+2.29 has no speaker list and speaks alone, refusing names.
+
+**LoRA (2.30).** A few clips can adapt a frozen voice - a speaker's style, a domain, a
+fix - without retraining it (`AudioTTSEngine.enable_lora`, LoRA, Hu et al., 2021):
+low-rank adapters over the attention output projections (`attn`), the feed-forward
+linears (`ffn`) and, optionally, the heads (`head`); the base model is frozen and the
+adapter is a fraction of its size. The adapter travels alone (`save_adapter` /
+`load_adapter`) or inside the checkpoint, and `merge_lora` folds it into the voice - a
+merged checkpoint loads as an ordinary model.
 
 Sub-folders are supported, so you can organise recordings by speaker or session; the
 engine treats them as one flat list.
@@ -122,6 +188,26 @@ All parameters and their defaults:
 | `augment_prob` | 0.0 | share of batches with a synthetic room; range [0, 1] |
 | `rt60_seconds` | 0.0 | length of that room in seconds; 0 = off |
 | `max_parse_seconds` | 45.0 | longest piece of speech before `generate` splits a text |
+| `vocoder` | `griffin` | what turns the spectrogram into sound (2.30): `griffin` or `neural` (a learned vocoder trained on the same clips) |
+| `vocoder_epochs` | 10 | epochs of the vocoder stage; range [1, …) |
+| `vocoder_lr` | 1e-3 | AdamW learning rate of the vocoder; range (0, 1) |
+| `vocoder_channels` | 96 | width of the vocoder net; range [8, …) |
+| `vocoder_batch_size` | 4 | clips per vocoder step (each one contributes its loss); range [1, …) |
+| `griffin_momentum` | 0.0 | Fast Griffin-Lim momentum; range [0, 1) (0 = plain) |
+| `prosody` | true | the pitch & energy heads and the decoder's conditioning on them (2.30) |
+| `f0_weight` | 0.1 | weight of the pitch error in the loss; range [0, 100] |
+| `energy_weight` | 0.05 | weight of the energy error in the loss; range [0, 100] |
+| `trim_silence_db` | 0.0 | silence below this dBFS is trimmed from both ends; range [-100, 0] (0 = off) |
+| `loudness_dbfs` | 0.0 | every clip levelled to this RMS; range [-60, 0] (0 = off) |
+| `gain_prob` | 0.0 | share of the batches at a random gain; range [0, 1] |
+| `gain_db` | 6.0 | that gain's range, ±dB; range [0, 24] |
+| `pitch_aug_prob` | 0.0 | share of the batches shifted along the mel bands; range [0, 1] |
+| `pitch_aug_bins` | 4 | the shift's reach, in mel bands; range [0, …) |
+| `specaug_prob` | 0.0 | share of the batches with SpecAugment masks; range [0, 1] |
+| `specaug_masks` | 2 | masks per clip; range [0, …) |
+| `specaug_time` | 8 | longest time mask, in frames; range [0, …) |
+| `specaug_freq` | 4 | longest band mask, in mel bands; range [0, …) |
+| `speakers` | — | the run's voices, from the folder's sub-folders (set by the trainer; a list keeps only those names) |
 | `seed` | 0 | random seed for data splitting and weight init |
 | `progress_every_seconds` | 0.5 | minimum seconds between progress callbacks |
 
@@ -182,12 +268,14 @@ auralite audio-train  --audio recordings/ [--preset tiny|small] \
                       [--seed N] [--val-split 0.05] [--resume CKPT] \
                       [--phone-style lower|strip_accent|fold|...] \
                       [--cache [N]] [--augment 0.3 --rt60 0.4] \
+                      [--vocoder griffin|neural] [--no-prosody] \
                       [--sample hello.wav] [--sample-text "Hello world."]
 
 auralite audio-generate --model audio_model.pt \
                         (--text "Say this." | --text-file notes.txt \
                          | --texts lines.txt --out-folder speech/) \
                         [--out speech.wav] [--speed 1.0] [--iterations N] \
+                        [--pitch 1.2] [--energy 0.9] [--pauses 1.0] \
                         [--max-seconds 45] [--gap 0.12]
 
 auralite audio-eval   --model audio_model.pt --audio recordings/ \
@@ -213,24 +301,59 @@ learning rate, epochs and other training settings but not the network shape.
 100 000) turns the clip cache on — on the second run of the same folder and settings the
 decoding stage is a file read. `--augment` and `--rt60` turn the synthetic room on.
 
+`--vocoder neural` trains the learned vocoder after the voice model (2.30); its epochs,
+learning rate and width are `vocoder_epochs`, `vocoder_lr` and `vocoder_channels` in
+`--params`. A stopped run keeps the voice and skips the vocoder stage. `--no-prosody`
+turns the pitch & energy heads off (`f0_weight` / `energy_weight` in `--params` weigh
+their loss).
+
+`audio-generate`'s `--pitch` and `--energy` scale the learned prosody of the checkpoint
+(1.0 = as trained; a voice without prosody heads ignores them), and `--pauses` scales the
+silences at commas and dashes (1.0 = natural, 0 = one breath). The clip cleaning and the
+batch augmentations of § 2 are `--params` settings (`trim_silence_db`, `loudness_dbfs`,
+`gain_prob`, `pitch_aug_prob`, `specaug_prob` and their companions).
+
 `audio-generate` speaks `--text`, a whole UTF-8 document with `--text-file` (split into
 pieces at `--max-seconds`), or one line per file with `--texts`, each line written as
 `0001.wav`, `0002.wav`, … into `--out-folder` (default `speech/`). `--gap` is the silence
-between the pieces of one text.
+between the pieces of one text. `--stream` (2.30, a single text) writes the WAV piece by
+piece as the voice speaks - the file grows on disk while the rest is still generating,
+and the printed lines say how much has been spoken.
 
 `audio-eval` measures mel L1 loss and length error (mean absolute frame-count error) on
 up to `--max-clips` clips from the folder. With `--audio-quality` every clip is also
 spoken and compared with its recording: **LSD** (log-spectral distance in dB, lower is
-better), **SNR** (dB, higher is better) and the **length ratio** of the spoken clip to the
-recording. Mel L1 says how the spectrograms compare; these say what is heard, and two
-models can rank differently. With `--json` the result is one JSON line.
+better), **SNR** (dB, higher is better), the **length ratio** of the spoken clip to the
+recording, and (2.30) the pitch: **F0 error** in semitones (the RMS of the pitch track's
+deviation over the frames where both are voiced), **V/UV** (the share of frames where the
+two disagree on what is voiced) and, with enough voiced pairs, the **contour correlation**
+(`audio_dsp.f0_metrics`). Mel L1 says how the spectrograms compare; these say what is
+heard, and two models can rank differently. With `--json` the result is one JSON line.
 
 `audio-info` prints what a checkpoint is: parameters, vocabulary size and conversion,
 sample rate, mel bands, network shape, the speech rate the training data implies
-(characters per second of audio, `chars_per_second`), the epochs and the per-epoch loss
+(characters per second of audio, `chars_per_second`), whether it speaks through
+Griffin-Lim or its learned vocoder (2.30), the epochs and the per-epoch loss
 history a 2.29 checkpoint keeps. `--json` for one line. A voice whose `chars_per_second` is
 far from a text's will speak it at the wrong speed — that number is the one to look at
 first.
+
+Every `audio-train` run goes into the **run library** (`auralite runs`, 2.30) like any
+other training run — its curve, its settings, its result; `--no-record` (or
+`AURALITE_NO_RUNS=1`) and `--run-name NAME` behave as they do for `auralite train`.
+
+The voices and the adapters of § 2 have their CLI too (2.30):
+
+```
+auralite audio-train  --audio clips/ --model voice.pt --speakers alice      # one voice of many
+auralite audio-train  --audio clips/ --model voice.pt --resume voice.pt \
+                      --lora 8 --save-adapter adapter.pt [--merge-lora]     # adapt a frozen voice
+auralite audio-generate --model voice.pt --speaker alice --text "Hello" --out hi.wav
+auralite audio-generate --model voice.pt --adapter adapter.pt --text "Hello" --out hi.wav
+```
+
+`--adapter` continues an adapter (with `--resume`) where `--lora` starts one; the two
+together are refused.
 
 ## 8. Checkpoints
 
@@ -238,9 +361,14 @@ Checkpoints are written as `.pt` (PyTorch `torch.save`) or `.safetensors` depend
 the file extension. The checkpoint format tag is `auralite-audio-tts-v1`; the
 `.safetensors` metadata key is `auralite-audio`. 2.29 writes `checkpoint_version: 2`,
 which adds the text conversion (`vocab.style`), the loss weights, the per-epoch history
-and the training summary (`characters per second`, clips, cache hits). A 2.28 checkpoint
-(v1) still loads: it has characters but no style, and it speaks exactly what it spoke
-before, because its characters were already normalised.
+and the training summary (`characters per second`, clips, cache hits). 2.30 writes
+`checkpoint_version: 3`, which adds the learned vocoder's weights and its spec when the
+run trained one (`vocoder: "neural"`). A 2.28 checkpoint (v1) still loads: it has
+characters but no style, and it speaks exactly what it spoke before, because its
+characters were already normalised; a v2 checkpoint loads and speaks through
+Griffin-Lim exactly as before. The prosody heads travel by their weights alone - a
+checkpoint that has them keeps its `pitch` / `energy` control, one that does not is
+built without them and speaks as it always did.
 
 Both formats store the model weights, the character vocabulary, and the training
 configuration (sample rate, n_fft, hop, n_mels, griffin_iters). Loading a checkpoint
@@ -264,7 +392,14 @@ model…* handle `.pt` and `.safetensors` checkpoints; *📏 Measure quality* re
 mel L1 and length errors on the training folder, and the LSD/SNR of the spoken clips when
 the tab measures the audio too. The *Text and loss* section of the form holds the 2.29
 settings: *Text conversion*, *Mel loss weight*, *Length loss weight*, *Remember decoded
-clips*, *Room share*, *RT60* and *Longest piece when speaking*.
+clips*, *Room share*, *RT60* and *Longest piece when speaking*, and the 2.30 prosody and
+data ones: *Pitch and energy (prosody)*, *Pitch loss weight*, *Energy loss weight*,
+*Silence trim*, *Loudness level*, *Gain augmentation share*, *Gain range*, *Pitch
+augmentation share*, *Pitch shift*, *SpecAugment share*, *SpecAugment masks*,
+*SpecAugment frame width* and *SpecAugment band width*. The
+*Audio (sound and spectrogram)* section holds the 2.30 vocoder settings: *Vocoder*
+(`griffin` / `neural`), *Fast Griffin-Lim momentum*, *Vocoder epochs*, *Vocoder learning
+rate*, *Vocoder width* and *Vocoder batch size*.
 
 **Studio — *Audio* tab.** The same controls in the Studio's panel layout. All heavy work
 runs off the UI thread; closing the Studio while training, speaking or measuring asks
@@ -304,3 +439,65 @@ auralite audio-train  --audio clips/ --preset tiny --epochs 2 --model tiny_voice
 auralite audio-generate --model tiny_voice.pt --text "hello world" --out out.wav
 auralite audio-eval   --model tiny_voice.pt --audio clips/
 ```
+
+## 11. The voice in the rest of AuraLite (2.30)
+
+A trained voice does not stop at the Audio tab:
+
+* **The OpenAI-compatible server.** `AURALITE_AUDIO_MODEL=tiny_voice.pt auralite serve`
+  speaks through `POST /v1/audio/speech` exactly as OpenAI's Audio API does: the request
+  `{model, input, voice, speed, response_format}` answers with the WAV bytes (`"wav"`,
+  the default) or raw little-endian 16-bit samples (`"pcm"`) at the model's rate.
+  `voice` is accepted and ignored (a checkpoint is one voice), `speed` runs 0.25–4.0,
+  and the usual auth, rate limits and queue apply. `AURALITE_CPU_INT8=1` quantizes the
+  voice at load.
+* **`.pt2` export.** `auralite export --model tiny_voice.pt --format pt2` writes the mel
+  model as a `torch.export` program (`tokens → mel`, dynamic batch and length) with its
+  config, characters and `max_frames` in the file's metadata, and — for a voice with a
+  learned vocoder — `name.vocoder.pt2` beside it (`mel → wav`). Load with
+  `auralite.audio_engine.load_audio_pt2` or plain `torch.export.load(...).module()`.
+* **The agent's `speak` tool.** `auralite.agent.set_voice_engine(engine)` registers a
+  voice and the tool-calling agent can speak its answers into WAV files.
+* **Dynamic INT8.** `engine.quantize_int8()` (or `AURALITE_CPU_INT8=1` in the server)
+  quantizes the mel model for faster inference — the same backend the text engine uses.
+  Inference-only: save the checkpoint before quantizing.
+* **The voices of one checkpoint.** A multi-speaker checkpoint speaks with
+  `generate(..., speaker=...)` — the server's `/v1/audio/speech` takes the name in its
+  `voice` field, and the agent's `speak` tool too.
+* **Comparing voices (2.30).** `auralite audio-compare --models a.pt b.pt --audio folder/`
+  speaks one folder with every checkpoint and prints one row per model: the mel L1 and
+  the length error, the LSD/SNR of what is heard, the pitch (F0 error in semitones,
+  V/UV, contour correlation) and the clip count (`--json` for a machine-readable line) —
+  the way to pick a checkpoint with the ears' numbers.
+
+## 12. Recognizing speech (ASR, 2.30)
+
+The other half of the audio engine listens: `auralite/asr_engine.py` trains a
+**speech recognizer from scratch** on the same folder format (`asr-train`), with the
+same mel front-end and no pretrained weights — a transformer encoder over the
+spectrogram trained with **CTC loss** (Graves et al., 2006), decoded greedily. The
+characters come from the transcripts (the shared `CharVocab`, `phone_style` and all),
+class 0 is the CTC blank, and no alignment is needed: CTC learns which frame carries
+which character.
+
+```
+auralite asr-train  --audio clips/ [--preset tiny|small] [--params p.json] --model asr.pt
+auralite asr-transcribe --model asr.pt --audio clip.wav [--json]
+auralite asr-eval   --model asr.pt --audio clips/ [--max-clips 64] [--json]
+```
+
+`asr-eval` reports **WER** (word error rate: the Levenshtein distance of the transcript
+and the reference over the reference's words) and **CER** (the same over characters),
+plus the share of clips transcribed exactly. `AudioASREngine.evaluate` and the
+`word_error_rate` / `char_error_rate` functions are the library form.
+
+**The listener measures the voice.** `audio-eval --asr asr.pt` lets the recognizer
+listen to every clip the voice speaks and reports `audio_wer` — the intelligibility of
+the voice through a listener's ears, not its spectrogram: two voices can tie on mel L1
+and differ on what a listener gets. The settings of a run (`asr-train --params`) are
+the front-end's (`sample_rate`, `n_fft`, `hop`, `n_mels`, `fmin`, `fmax`,
+`max_seconds`, the cleaning) and the model's (`d_model`, `n_layers`, `n_heads`,
+`dropout`) plus the training ones (`epochs`, `batch_size`, `lr`, `weight_decay`,
+`grad_clip`, `val_split`, `early_stopping_patience`, `restore_best_weights`, `seed`,
+`phone_style`); the presets `tiny` and `small` fill the form. Runs go into the run
+library (`method: asr`) like voice runs do.

@@ -739,6 +739,57 @@ def _record_train_run(args: argparse.Namespace, data: Any, params: dict, engine:
         return None
 
 
+def _record_audio_run(args: argparse.Namespace, params: dict, engine: Any = None,
+                      method: str = "tts") -> Any:
+    """2.30: a :class:`~auralite.runs.RunRecorder` for `auralite audio-train` (and,
+    with `method`, `asr-train`), or None (--no-record, AURALITE_NO_RUNS=1). The
+    library records a voice run's curve, settings and result exactly like any other
+    training run."""
+    from auralite import runs as runlib
+    if getattr(args, "no_record", False) or not runlib.recording_enabled():
+        return None
+    resume = getattr(args, "resume", None) or ""
+    try:
+        recorder = runlib.RunRecorder(
+            kind="train" if not resume else "finetune", source="cli",
+            name=getattr(args, "run_name", None) or "",
+            base={"spec": resume,
+                  "label": runlib.base_label(resume, "train" if not resume else "finetune",
+                                             str(getattr(args, "preset", "") or ""))},
+            method=method,
+            data={"paths": [args.audio], "kind": "audio", "records": None},
+            params=dict(params), hardware=runlib.machine_summary(engine), files="paths")
+        recorder.record["output"] = os.path.abspath(args.model)
+        recorder._write()
+        return recorder
+    except OSError as err:
+        print(f"note: the run is not recorded ({err})", file=sys.stderr)
+        return None
+
+
+def _runs_progress(recorder: Any, inner: Any) -> Any:
+    """2.30: the audio engine's progress as the run library's callback sees it.
+
+    ``AudioTTSEngine`` reports batches as stages; the recorder counts steps - this
+    passes every report on with the step and batch numbers of its stage counters and
+    the phase it means, so ``metrics.jsonl`` gets the run's curve.
+    """
+    call = recorder.callback(inner)
+
+    def progress(epoch: Any, total: Any, loss: Any = None, val: Any = None,
+                 info: dict | None = None) -> None:
+        info = dict(info or {})
+        if info.get("is_epoch_end"):
+            info["phase"] = "epoch_end"
+        elif info.get("stage") == "train":
+            info["phase"] = "train"
+        info.setdefault("global_step", info.get("stage_done"))
+        info.setdefault("batch", info.get("stage_done"))
+        call(epoch, total, loss, val, info)
+
+    return progress
+
+
 def _cli_continue_point(model: str, params: dict, summary: dict) -> str | None:
     """Where a run of `auralite train` continues from (2.20): the saved model
     after a stop, else its autosave."""
@@ -1307,6 +1358,26 @@ def cmd_import(args: argparse.Namespace) -> int:
     return 0
 
 
+def _export_audio(args: argparse.Namespace) -> int:
+    """2.30: a voice checkpoint exports as .pt2 - the mel model, and its vocoder."""
+    from auralite.audio_engine import AudioTTSEngine
+    if args.format != "pt2":
+        print("error: a voice checkpoint exports to .pt2 only (torch.export: the mel "
+              "model and its vocoder)", file=sys.stderr)
+        return 2
+    out = args.out or os.path.splitext(args.model)[0] + EXPORT_SUFFIXES["pt2"]
+    engine = AudioTTSEngine()
+    try:
+        engine.load_model(args.model)
+        info = engine.export_pt2(out, dynamic=not args.static)
+    except (ValueError, RuntimeError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    print(f"exported: {out} (mel model, up to {info['max_frames']} frames)"
+          + (f" | vocoder: {info['vocoder']}" if info.get("vocoder") else ""))
+    return 0
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     """Export a native checkpoint as .pt2 (torch.export), ONNX or TorchScript."""
     import warnings
@@ -1317,6 +1388,10 @@ def cmd_export(args: argparse.Namespace) -> int:
     if not os.path.exists(args.model):
         print(f"error: checkpoint not found: {args.model}", file=sys.stderr)
         return 2
+    # 2.30: a voice checkpoint exports its mel model (and its vocoder) as .pt2
+    from auralite.audio_engine import is_audio_checkpoint
+    if is_audio_checkpoint(args.model):
+        return _export_audio(args)
     engine = AuraLiteEngine()
     engine.load_model(args.model)
     if engine.is_gguf_model() or engine.is_hf_model():
@@ -1585,11 +1660,12 @@ def _audio_train_params(args: argparse.Namespace) -> tuple[dict, str | None]:
         except ValueError as err:
             return {}, str(err)
     for key in ("epochs", "batch_size", "seed", "val_split", "sample_rate", "phone_style",
-                "cache_max_clips", "augment_prob", "rt60_seconds"):
+                "cache_max_clips", "augment_prob", "rt60_seconds", "vocoder", "prosody",
+                "speakers"):
         value = getattr(args, key, None)
         if value is not None:
             params[key] = value
-    known = set(AudioTTSEngine.DEFAULTS) | {"continue_training"}
+    known = set(AudioTTSEngine.DEFAULTS) | {"continue_training", "speakers"}
     unknown = sorted(k for k in params if k not in known)
     if unknown:
         hints = []
@@ -1620,15 +1696,34 @@ def cmd_audio_train(args: argparse.Namespace) -> int:
     if args.resume:
         engine.load_model(args.resume)
         params["continue_training"] = True
+    # 2.30: LoRA - a new adapter over the frozen base, or the one of --adapter kept
+    # training; --speakers is a run-level filter the engine applies
+    if getattr(args, "adapter", None) and getattr(args, "lora", None):
+        print("error: --adapter continues an adapter, --lora starts one - choose one",
+              file=sys.stderr)
+        return 2
+    try:
+        if getattr(args, "adapter", None):
+            engine.load_adapter(args.adapter)
+        elif getattr(args, "lora", None):
+            engine.enable_lora(int(args.lora))
+    except (ValueError, RuntimeError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    recorder = _record_audio_run(args, params, engine)
     stop_event = threading.Event()
     previous = _stop_on_sigint(stop_event, "stopping after this batch; the weights trained "
                                            "so far are saved")
     t0 = time.perf_counter()
+    printer = None if getattr(args, "quiet", False) else _ProgressPrinter()
     try:
         engine.train(args.audio, params,
-                     progress_callback=None if getattr(args, "quiet", False)
-                     else _ProgressPrinter(), stop_event=stop_event)
+                     progress_callback=_runs_progress(recorder, printer)
+                     if recorder is not None else printer,
+                     stop_event=stop_event)
     except ValueError as err:
+        if recorder is not None:
+            recorder.fail(err)
         print(f"error: {err}", file=sys.stderr)
         return 2
     finally:
@@ -1636,9 +1731,23 @@ def cmd_audio_train(args: argparse.Namespace) -> int:
             signal.signal(signal.SIGINT, previous)
     summary = engine.last_train_summary
     if summary.get("stopped_during"):
+        if recorder is not None:
+            recorder.finish(dict(summary, stop_reason="stopped"))
         print("stopped while decoding the clips; nothing saved")
         return 130
+    # 2.30: the adapter travels alone (--save-adapter) and may fold into the voice
+    # (--merge-lora) before the checkpoint is written
+    if getattr(args, "save_adapter", None):
+        engine.save_adapter(args.save_adapter)
+    if getattr(args, "merge_lora", None) and getattr(engine.model, "lora_rank", 0):
+        engine.merge_lora()
     engine.save_model(args.model)
+    if recorder is not None:
+        # 2.30: the run keeps its curve, its settings and its result in the library;
+        # a stopped run keeps its model as the checkpoint it continues from
+        stopped = bool(summary.get("stopped"))
+        recorder.finish(dict(summary, stop_reason="stopped" if stopped else None),
+                        result=args.model, checkpoint=args.model if stopped else None)
     line = (f"saved: {args.model} | {summary.get('epochs_run')} epochs in "
             f"{time.perf_counter() - t0:.1f}s | {summary.get('clips')} clips | "
             f"params {engine.count_parameters():,}")
@@ -1646,6 +1755,9 @@ def cmd_audio_train(args: argparse.Namespace) -> int:
         line += f" | loss {summary['final_loss']:.4f}"
     if summary.get("best_score") is not None:
         line += f" | best {summary['best_score']:.4f}"
+    # 2.30: a run that trained the learned vocoder says so
+    if summary.get("vocoder") == "neural":
+        line += f" | vocoder neural ({summary.get('vocoder_parameters', 0):,} params)"
     print(line)
     if args.sample:
         engine.generate(args.sample_text, args.sample)
@@ -1672,6 +1784,8 @@ def cmd_audio_generate(args: argparse.Namespace) -> int:
     engine = AudioTTSEngine()
     try:
         engine.load_model(args.model)
+        if getattr(args, "adapter", None):
+            engine.load_adapter(args.adapter)   # 2.30: speak through an adapter
     except (ValueError, RuntimeError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
@@ -1692,7 +1806,9 @@ def cmd_audio_generate(args: argparse.Namespace) -> int:
             texts = [line for line in lines if line]
             folder = args.out_folder or "speech"
             written = engine.speak_to_folder(texts, folder, speed=args.speed,
-                                             iterations=args.iterations)
+                                             iterations=args.iterations, pitch=args.pitch,
+                                             energy=args.energy, pauses=args.pauses,
+                                             speaker=args.speaker)
             if not written:
                 print("error: the file holds no text to speak", file=sys.stderr)
                 return 2
@@ -1710,8 +1826,31 @@ def cmd_audio_generate(args: argparse.Namespace) -> int:
         if not str(text or "").strip():
             print("error: the text is empty", file=sys.stderr)
             return 2
+        if args.stream:
+            # 2.30: the WAV is written piece by piece as the voice speaks
+            import wave as wave_module
+            spoken = 0
+            with wave_module.open(args.out, "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(rate)
+                for i, piece in enumerate(engine.generate_streaming(
+                        text, speed=args.speed, iterations=args.iterations,
+                        pitch=args.pitch, energy=args.energy, pauses=args.pauses,
+                        speaker=args.speaker, **options), 1):
+                    handle.writeframes((piece.clamp(-1.0, 1.0).numpy() * 32767.0)
+                                       .astype("<i2").tobytes())
+                    spoken += int(piece.numel())
+                    if not getattr(args, "quiet", False):
+                        print(f"piece {i}: {spoken / rate:.2f}s spoken")
+            if not getattr(args, "quiet", False):
+                print(f"saved: {args.out} ({spoken / rate:.2f}s of audio at {rate} Hz, "
+                      f"streamed)")
+            return 0
         wav = engine.generate(text, args.out, speed=args.speed,
-                              iterations=args.iterations, **options)
+                              iterations=args.iterations, pitch=args.pitch,
+                              energy=args.energy, pauses=args.pauses,
+                              speaker=args.speaker, **options)
     except ValueError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
@@ -1719,6 +1858,164 @@ def cmd_audio_generate(args: argparse.Namespace) -> int:
     extra = f", {pieces} pieces" if pieces and pieces > 1 else ""
     print(f"saved: {args.out} ({wav.numel() / rate:.2f}s of audio at {rate} Hz, "
           f"{time.perf_counter() - t0:.2f}s{extra})")
+    return 0
+
+
+def cmd_audio_compare(args: argparse.Namespace) -> int:
+    """2.30: how several voice checkpoints speak the same folder."""
+    from auralite.audio_engine import compare_voices, format_voice_comparison
+    if not os.path.isdir(args.audio):
+        print(f"error: audio folder not found: {args.audio}", file=sys.stderr)
+        return 2
+    missing = [m for m in args.models if not os.path.exists(m)]
+    if missing:
+        print(f"error: checkpoint not found: {missing[0]}", file=sys.stderr)
+        return 2
+    try:
+        result = compare_voices(args.models, args.audio, max_clips=args.max_clips,
+                                iterations=args.iterations)
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result))
+        return 0
+    print(format_voice_comparison(result))
+    return 0
+
+
+def _asr_train_params(args: argparse.Namespace) -> tuple[dict, str | None]:
+    """Merge --preset, --params and the flag overrides of `asr-train` (2.30), with the
+    same strictness and the same "did you mean" hints as the voice trainer."""
+    import difflib
+
+    from auralite.asr_engine import ASR_PRESETS, AudioASREngine, validate_asr_params
+    params: dict = {}
+    if args.preset:
+        wanted = args.preset.strip().lower()
+        if wanted not in ASR_PRESETS:
+            return {}, f"unknown --preset {args.preset!r} (choose: {', '.join(ASR_PRESETS)})"
+        params.update(ASR_PRESETS[wanted])
+    if args.params:
+        try:
+            params.update(_read_params(args.params))
+        except ValueError as err:
+            return {}, str(err)
+    for key in ("epochs", "batch_size", "seed", "val_split", "sample_rate"):
+        value = getattr(args, key, None)
+        if value is not None:
+            params[key] = value
+    known = set(AudioASREngine.DEFAULTS)
+    unknown = sorted(k for k in params if k not in known)
+    if unknown:
+        hints = []
+        for key in unknown:
+            close = difflib.get_close_matches(key, sorted(known), n=1)
+            hints.append(f"{key!r}" + (f" (did you mean {close[0]!r}?)" if close else ""))
+        return {}, "unknown ASR training parameter(s): " + ", ".join(hints)
+    errors = validate_asr_params({**AudioASREngine.DEFAULTS, **params})
+    if errors:
+        return {}, "invalid ASR training parameters: " + "; ".join(errors)
+    return params, None
+
+
+def cmd_asr_train(args: argparse.Namespace) -> int:
+    """2.30: train a from-scratch speech recognizer on a folder of clips."""
+    from auralite.asr_engine import AudioASREngine
+    if not os.path.isdir(args.audio):
+        print(f"error: audio folder not found: {args.audio}", file=sys.stderr)
+        return 2
+    params, error = _asr_train_params(args)
+    if error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    engine = AudioASREngine()
+    recorder = _record_audio_run(args, params, engine, method="asr")
+    stop_event = threading.Event()
+    previous = _stop_on_sigint(stop_event, "stopping after this batch; the weights trained "
+                                           "so far are saved")
+    t0 = time.perf_counter()
+    printer = None if getattr(args, "quiet", False) else _ProgressPrinter()
+    try:
+        engine.train(args.audio, params,
+                     progress_callback=_runs_progress(recorder, printer)
+                     if recorder is not None else printer,
+                     stop_event=stop_event)
+    except (ValueError, RuntimeError) as err:
+        if recorder is not None:
+            recorder.fail(err)
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGINT, previous)
+    summary = engine.last_train_summary
+    if summary.get("stopped_during"):
+        if recorder is not None:
+            recorder.finish(dict(summary, stop_reason="stopped"))
+        print("stopped while decoding the clips; nothing saved")
+        return 130
+    engine.save_model(args.model)
+    if recorder is not None:
+        recorder.finish(dict(summary, stop_reason="stopped" if summary.get("stopped")
+                             else None),
+                        result=args.model,
+                        checkpoint=args.model if summary.get("stopped") else None)
+    line = (f"saved: {args.model} | {summary.get('epochs_run')} epochs in "
+            f"{time.perf_counter() - t0:.1f}s | {summary.get('clips')} clips | "
+            f"params {engine.describe()['parameters']:,}")
+    if summary.get("final_loss") is not None:
+        line += f" | CTC loss {summary['final_loss']:.4f}"
+    print(line)
+    return 0
+
+
+def cmd_asr_transcribe(args: argparse.Namespace) -> int:
+    """2.30: transcribe one clip with a from-scratch recognizer."""
+    from auralite.asr_engine import AudioASREngine
+    if not os.path.exists(args.model):
+        print(f"error: checkpoint not found: {args.model}", file=sys.stderr)
+        return 2
+    if not os.path.exists(args.audio):
+        print(f"error: clip not found: {args.audio}", file=sys.stderr)
+        return 2
+    engine = AudioASREngine()
+    try:
+        engine.load_model(args.model)
+        text = engine.transcribe(args.audio)
+    except (ValueError, RuntimeError, OSError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"audio": args.audio, "text": text}))
+    else:
+        print(text)
+    return 0
+
+
+def cmd_asr_eval(args: argparse.Namespace) -> int:
+    """2.30: measure a recognizer - WER and CER on a folder of clips."""
+    from auralite.asr_engine import AudioASREngine
+    if not os.path.exists(args.model):
+        print(f"error: checkpoint not found: {args.model}", file=sys.stderr)
+        return 2
+    if not os.path.isdir(args.audio):
+        print(f"error: audio folder not found: {args.audio}", file=sys.stderr)
+        return 2
+    engine = AudioASREngine()
+    try:
+        engine.load_model(args.model)
+        result = engine.evaluate(args.audio, max_clips=args.max_clips)
+    except (ValueError, RuntimeError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"model": args.model, **result}))
+        return 0
+    print(f"model: {args.model} ({engine.describe()['parameters']:,} params)")
+    print(f"WER: {100.0 * result['wer']:.1f}%  CER: {100.0 * result['cer']:.1f}%  "
+          f"exact: {100.0 * result['exact']:.0f}%  ({int(result['clips'])} clips, "
+          f"lower is better)")
     return 0
 
 
@@ -1744,6 +2041,18 @@ def cmd_audio_info(args: argparse.Namespace) -> int:
     print(f"parameters: {info['parameters']:,} | vocabulary: {info['vocabulary']} "
           f"({info['phone_style']}) | {info['sample_rate']} Hz, {info['n_mels']} mel bands")
     print(f"network: width {info['d_model']}, {info['n_layers']} layers, {info['n_heads']} heads")
+    # 2.30: Griffin-Lim or the learned vocoder of the checkpoint, and what it does with
+    # its voice
+    if info.get("vocoder") == "neural":
+        print(f"vocoder: neural ({info.get('vocoder_parameters', 0):,} parameters)")
+    else:
+        print("vocoder: Griffin-Lim")
+    print("prosody: pitch & energy heads (pitch/energy control)"
+          if info.get("prosody") else "prosody: off")
+    if info.get("speakers"):
+        print("speakers: " + ", ".join(info["speakers"]))
+    if info.get("lora"):
+        print(f"lora: rank {info['lora']}")
     if info.get("chars_per_second"):
         print(f"speaks: {info['chars_per_second']:.1f} characters per second of audio")
     if info.get("epochs_run"):
@@ -1769,9 +2078,18 @@ def cmd_audio_eval(args: argparse.Namespace) -> int:
     except (ValueError, RuntimeError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
+    asr = None
+    if getattr(args, "asr", None):           # 2.30: a listener for the spoken words
+        from auralite.asr_engine import AudioASREngine
+        asr = AudioASREngine()
+        try:
+            asr.load_model(args.asr)
+        except (ValueError, RuntimeError) as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
     try:
         result = engine.evaluate(args.audio, max_clips=args.max_clips, audio=args.audio_quality,
-                                 iterations=args.iterations)
+                                 iterations=args.iterations, asr=asr)
     except ValueError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
@@ -1790,6 +2108,17 @@ def cmd_audio_eval(args: argparse.Namespace) -> int:
               f"SNR {'inf' if snr == float('inf') else f'{snr:.2f}'} dB, "
               f"length ratio {result['audio_length_ratio']:.2f}  (lower is better, "
               f"SNR higher)")
+    # 2.30: the pitch beside the timbre
+    if "audio_f0_rmse_semitones" in result:
+        corr = result.get("audio_f0_corr")
+        print(f"pitch: F0 error {result['audio_f0_rmse_semitones']:.2f} semitones, "
+              f"V/UV {100.0 * result['audio_vuv_error']:.0f}%"
+              + (f", contour corr {corr:.2f}" if corr is not None else "")
+              + "  (lower is better, corr higher)")
+    # 2.30: how wrong a listener hears the words (--asr)
+    if "audio_wer" in result:
+        print(f"intelligibility: WER {100.0 * result['audio_wer']:.1f}%  (the "
+              f"recognizer's transcript of the spoken clips; lower is better)")
     return 0
 
 
@@ -2654,6 +2983,32 @@ def build_parser() -> argparse.ArgumentParser:
                         "needs --rt60")
     p.add_argument("--rt60", dest="rt60_seconds", type=float,
                    help="length of the synthetic room in seconds, e.g. 0.3 (0 = none)")
+    # 2.30
+    p.add_argument("--vocoder", choices=("griffin", "neural"),
+                   help="what turns the spectrogram into sound: griffin (Griffin-Lim, "
+                        "default) or neural (a small learned vocoder trained on the same "
+                        "clips - less metallic; see --params for vocoder_epochs/lr)")
+    p.add_argument("--no-prosody", dest="prosody", action="store_const", const=False,
+                   default=None,
+                   help="do not learn the pitch and the energy of the voice (the "
+                        "prosody heads; --pitch/--energy then do nothing)")
+    p.add_argument("--no-record", action="store_true",
+                   help="do not record this run in the run library (auralite runs)")
+    p.add_argument("--run-name", metavar="NAME",
+                   help="a name for the run library entry of this run")
+    # 2.30: speakers and LoRA
+    p.add_argument("--speakers", nargs="+", metavar="NAME",
+                   help="train only these speakers (the folder's sub-folder names)")
+    p.add_argument("--lora", type=int, metavar="RANK",
+                   help="train LoRA adapters over the frozen model of --resume "
+                        "(e.g. rank 8); --save-adapter keeps the adapter alone")
+    p.add_argument("--adapter", metavar="CKPT",
+                   help="start from this LoRA adapter (with --resume), and keep "
+                        "training it")
+    p.add_argument("--save-adapter", metavar="CKPT",
+                   help="also save the trained LoRA adapter alone")
+    p.add_argument("--merge-lora", action="store_true",
+                   help="fold the adapters into the voice before --model is saved")
     p.add_argument("--resume", metavar="CKPT",
                    help="continue training this checkpoint (its architecture is kept)")
     p.add_argument("--sample", metavar="WAV",
@@ -2686,6 +3041,21 @@ def build_parser() -> argparse.ArgumentParser:
                         "model's max_parse_seconds, 45 s)")
     p.add_argument("--gap", dest="gap_seconds", type=float, default=None,
                    help="silence between pieces in seconds (default 0.12)")
+    # 2.30: the voice and the pauses
+    p.add_argument("--pitch", type=float, default=1.0,
+                   help="pitch multiplier on the learned prosody (1.0 = as trained)")
+    p.add_argument("--energy", type=float, default=1.0,
+                   help="loudness multiplier on the learned prosody (1.0 = as trained)")
+    p.add_argument("--pauses", type=float, default=1.0,
+                   help="scale of the pauses at commas and dashes (1.0 = natural, "
+                        "0 = one breath)")
+    p.add_argument("--speaker", metavar="NAME",
+                   help="the voice of a checkpoint that learned several speakers")
+    p.add_argument("--adapter", metavar="CKPT",
+                   help="speak through this LoRA adapter")
+    p.add_argument("--stream", action="store_true",
+                   help="write the WAV piece by piece as the voice speaks (a single "
+                        "text; the file grows on disk while it generates)")
     p.set_defaults(func=cmd_audio_generate)
 
     p = sub.add_parser("audio-eval", help="measure a text-to-speech model: mel L1 loss and "
@@ -2698,18 +3068,79 @@ def build_parser() -> argparse.ArgumentParser:
     # 2.29: speak every clip and compare the audio, not only the spectrograms
     p.add_argument("--audio-quality", dest="audio_quality", action="store_true",
                    help="also speak each clip and report LSD/SNR against the recording")
+    p.add_argument("--asr", metavar="CKPT",
+                   help="a recognizer that listens to the spoken clips and reports "
+                        "their intelligibility (WER, 2.30)")
     p.add_argument("--iterations", type=int, default=None,
                    help="Griffin-Lim iterations of --audio-quality (default: the model's)")
     p.add_argument("--json", action="store_true", help="print the result as one JSON line")
     p.set_defaults(func=cmd_audio_eval)
 
     # 2.29: what a text-to-speech checkpoint is
+    p = sub.add_parser("audio-compare", help="how several voice checkpoints speak the "
+                                             "same folder (2.30)")
+    _add_common_flags(p, suppress_defaults=True)
+    p.add_argument("--models", nargs="+", required=True, metavar="CKPT",
+                   help="the checkpoints to compare")
+    p.add_argument("--audio", required=True,
+                   help="folder of clips with transcripts to speak and measure against")
+    p.add_argument("--max-clips", dest="max_clips", type=int, default=32,
+                   help="how many clips to measure (default 32)")
+    p.add_argument("--iterations", type=int, default=None,
+                   help="Griffin-Lim iterations (default: each model's own)")
+    p.add_argument("--json", action="store_true", help="print the result as one JSON line")
+    p.set_defaults(func=cmd_audio_compare)
+
     p = sub.add_parser("audio-info", help="inspect a text-to-speech checkpoint: parameters, "
                                           "vocabulary, rate, speech speed, history")
     _add_common_flags(p, suppress_defaults=True)
     p.add_argument("--model", required=True)
     p.add_argument("--json", action="store_true", help="print the result as one JSON line")
     p.set_defaults(func=cmd_audio_info)
+
+    # 2.30: the other half - a model that listens
+    p = sub.add_parser("asr-train", help="train a from-scratch speech recognizer on a "
+                                         "folder of clips with transcripts (2.30)")
+    _add_common_flags(p, suppress_defaults=True)
+    p.add_argument("--audio", required=True,
+                   help="folder of clips (WAV/FLAC/Ogg/MP3) with metadata.csv or .txt "
+                        "transcripts, as audio-train reads them")
+    p.add_argument("--preset", help="tiny | small")
+    p.add_argument("--params", metavar="FILE",
+                   help="JSON file with ASR training params (keys of "
+                        "AudioASREngine.DEFAULTS), or the JSON itself")
+    p.add_argument("--model", default="asr.pt",
+                   help="output checkpoint (.pt or .safetensors)")
+    p.add_argument("--epochs", type=int)
+    p.add_argument("--batch-size", dest="batch_size", type=int)
+    p.add_argument("--sample-rate", dest="sample_rate", type=int)
+    p.add_argument("--seed", type=int)
+    p.add_argument("--val-split", dest="val_split", type=float, default=0.05,
+                   help="held-out fraction for the validation loss (default 0.05; 0 = off)")
+    p.add_argument("--no-record", action="store_true",
+                   help="do not record this run in the run library (auralite runs)")
+    p.add_argument("--run-name", metavar="NAME",
+                   help="a name for the run library entry of this run")
+    p.set_defaults(func=cmd_asr_train)
+
+    p = sub.add_parser("asr-transcribe", help="transcribe one clip with a recognizer "
+                                              "(2.30)")
+    _add_common_flags(p, suppress_defaults=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--audio", required=True, help="the clip to transcribe")
+    p.add_argument("--json", action="store_true", help="print one JSON line")
+    p.set_defaults(func=cmd_asr_transcribe)
+
+    p = sub.add_parser("asr-eval", help="measure a recognizer: WER and CER on a folder "
+                                        "of clips (2.30)")
+    _add_common_flags(p, suppress_defaults=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--audio", required=True,
+                   help="folder of clips with transcripts to measure against")
+    p.add_argument("--max-clips", dest="max_clips", type=int, default=64,
+                   help="clips to measure (default 64)")
+    p.add_argument("--json", action="store_true", help="print the result as one JSON line")
+    p.set_defaults(func=cmd_asr_eval)
 
     # 2.19: what this computer can train, and the desktop app
     p = sub.add_parser("doctor", help="check this computer and recommend a model and settings "

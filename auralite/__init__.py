@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import importlib
 
-__version__ = "2.29.2"
+__version__ = "2.30.0"
 
 #: Public name → module that defines it (resolved on first attribute access).
 _LAZY = {

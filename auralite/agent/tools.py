@@ -223,6 +223,36 @@ def _tool_calculate(sandbox, expression: str) -> ToolResult:
 
 # ── Registry ─────────────────────────────────────────────────────────────────
 
+# ── The speak tool (2.30): a registered voice, if the host app has one ─────────
+
+_VOICE: list[Any] = []
+
+
+def set_voice_engine(engine: Any) -> None:
+    """Register the text-to-speech engine the ``speak`` tool speaks with (2.30).
+
+    The host app that owns an :class:`~auralite.audio_engine.AudioTTSEngine` (the
+    CLI, a window, the server) registers it here and the agent can speak; without
+    a registration ``speak`` says so instead of failing loudly.
+    """
+    _VOICE.clear()
+    if engine is not None:
+        _VOICE.append(engine)
+
+
+def _tool_speak(sandbox, text: str, out: str = "speech.wav") -> ToolResult:
+    if not _VOICE:
+        return ToolResult.fail("no voice loaded: start the agent with an audio "
+                               "checkpoint (set_voice_engine) first")
+    if not str(text).strip():
+        return ToolResult.fail("the text to speak is empty")
+    try:
+        _VOICE[0].generate(str(text), str(out))
+    except (OSError, ValueError, RuntimeError) as err:
+        return ToolResult.fail(str(err))
+    return ToolResult(output=f"spoken: {out}", success=True)
+
+
 TOOL_REGISTRY: dict[str, ToolDef] = {
     "python": ToolDef(
         name="python",
@@ -282,6 +312,17 @@ TOOL_REGISTRY: dict[str, ToolDef] = {
         parameters={"expression": {"type": "string", "description": "Math expression"}},
         handler=_tool_calculate,
         example='<tool name="calculate">2**32 + math.pi</tool>',
+    ),
+    "speak": ToolDef(
+        name="speak",
+        description="Speak a text with the loaded voice (an audio checkpoint) into a "
+                    "WAV file. Only works when a voice is registered.",
+        parameters={
+            "text": {"type": "string", "description": "The text to speak"},
+            "out": {"type": "string", "description": "WAV filename (default speech.wav)"},
+        },
+        handler=_tool_speak,
+        example='<tool name="speak" out="hello.wav">Hello!</tool>',
     ),
 }
 

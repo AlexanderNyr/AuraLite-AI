@@ -52,7 +52,9 @@ def test_presets_are_valid_field_values():
 
 
 def test_generation_kwargs():
-    assert audiogen.generation_kwargs() == {"speed": 1.0, "iterations": None}
+    assert audiogen.generation_kwargs() == {"speed": 1.0, "iterations": None,
+                                            "pitch": 1.0, "energy": 1.0, "pauses": 1.0,
+                                            "speaker": None}
     assert audiogen.generation_kwargs(speed="", iterations="  ")["speed"] == 1.0
     assert audiogen.generation_kwargs(speed=99)["speed"] == audiogen.MAX_SPEED
     assert audiogen.generation_kwargs(speed=0.001)["speed"] == audiogen.MIN_SPEED

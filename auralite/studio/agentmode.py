@@ -35,7 +35,9 @@ TOOL_WORDS = (N_("Execute Python code in a sandboxed subprocess."),
               N_("List files in a sandbox directory."),
               N_("Install a Python package with pip."),
               N_("Search the web and return relevant snippets."),
-              N_("Evaluate a mathematical expression safely."))
+              N_("Evaluate a mathematical expression safely."),
+              N_("Speak a text with the loaded voice (an audio checkpoint) into a WAV "
+                 "file. Only works when a voice is registered."))
 WARNING = N_("In agent mode the model can run Python code and commands on this computer, "
              "with your permissions, in a temporary folder that is deleted afterwards; it can "
              "also read files elsewhere and use the network. That limits the damage of a "

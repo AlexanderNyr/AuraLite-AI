@@ -64,6 +64,18 @@ FIELDS: tuple[Field, ...] = (
           tip=N_("Longer clips are cut to this length")),
     Field("griffin_iters", N_("Griffin-Lim iterations"), "48", section="audio",
           tip=N_("More iterations give cleaner sound when speaking, and take longer")),
+    # 2.30: what turns the spectrogram into sound
+    Field("vocoder", N_("Vocoder"), "griffin", "choice", "audio",
+          ("griffin", "neural"),
+          tip=N_("Griffin-Lim (no training) or a small learned vocoder trained on the same "
+                 "clips - cleaner, less metallic sound")),
+    Field("griffin_momentum", N_("Fast Griffin-Lim momentum"), "0.0", "float", "audio",
+          tip=N_("Every iteration extrapolates past its estimate; 0 = the plain algorithm")),
+    Field("vocoder_epochs", N_("Vocoder epochs"), "10", section="audio",
+          tip=N_("How long the learned vocoder trains after the voice model")),
+    Field("vocoder_lr", N_("Vocoder learning rate"), "0.001", "float", "audio"),
+    Field("vocoder_channels", N_("Vocoder width"), "96", section="audio"),
+    Field("vocoder_batch_size", N_("Vocoder batch size"), "4", section="audio"),
     # the network
     Field("d_model", N_("Model width"), "128", section="network",
           tip=N_("The width of the network: more learns more, and takes longer")),
@@ -97,6 +109,12 @@ FIELDS: tuple[Field, ...] = (
     Field("mel_weight", N_("Mel loss weight"), "1.0", "float", "text"),
     Field("len_weight", N_("Length loss weight"), "0.1", "float", "text",
           tip=N_("How much the length predictor counts next to the frames")),
+    # 2.30: the prosody heads and what their loss weighs
+    Field("prosody", N_("Pitch and energy (prosody)"), True, "bool", "text",
+          tip=N_("Two heads learn the pitch and the energy of each clip; speaking can "
+                 "then shift them (--pitch / --energy)")),
+    Field("f0_weight", N_("Pitch loss weight"), "0.1", "float", "text"),
+    Field("energy_weight", N_("Energy loss weight"), "0.05", "float", "text"),
     Field("cache_max_clips", N_("Remember decoded clips (0 = no)"), "0", section="text",
           tip=N_("A later run on the same folder and settings reads its clips instead of "
                  "decoding them again")),
@@ -106,6 +124,25 @@ FIELDS: tuple[Field, ...] = (
           tip=N_("How long the synthetic room rings, e.g. 0.3 (0 = none)")),
     Field("max_parse_seconds", N_("Longest piece when speaking (s)"), "45.0", "float", "text",
           tip=N_("A longer text is spoken in pieces of this length, joined by a short gap")),
+    # 2.30: cleaning the clips and the batch augmentations
+    Field("trim_silence_db", N_("Silence trim (dBFS, 0 = off)"), "0.0", "float", "text",
+          tip=N_("The leading and trailing silence below this level is cut (0 = keep the "
+                 "clip as it is)")),
+    Field("loudness_dbfs", N_("Loudness level (dBFS, 0 = off)"), "0.0", "float", "text",
+          tip=N_("Every clip is levelled to this RMS (0 = keep its loudness)")),
+    Field("gain_prob", N_("Gain augmentation share"), "0.0", "float", "text",
+          tip=N_("The share of the batches spoken at a random gain")),
+    Field("gain_db", N_("Gain range (±dB)"), "6.0", "float", "text"),
+    Field("pitch_aug_prob", N_("Pitch augmentation share"), "0.0", "float", "text",
+          tip=N_("The share of the batches shifted along the mel bands, with the pitch "
+                 "target corrected")),
+    Field("pitch_aug_bins", N_("Pitch shift (mel bands)"), "4", section="text"),
+    Field("specaug_prob", N_("SpecAugment share"), "0.0", "float", "text",
+          tip=N_("The share of the batches with random time and band masks over the "
+                 "spectrogram")),
+    Field("specaug_masks", N_("SpecAugment masks"), "2", section="text"),
+    Field("specaug_time", N_("SpecAugment frame width"), "8", section="text"),
+    Field("specaug_freq", N_("SpecAugment band width"), "4", section="text"),
 )
 FIELD_BY_KEY = {f.key: f for f in FIELDS}
 
@@ -168,13 +205,24 @@ def _labelled(error: str) -> str:
     return f"{tr(field.label)} {rest}" if field is not None and rest else error
 
 
-def generation_kwargs(*, speed: Any = 1.0, iterations: Any = "") -> dict[str, Any]:
+def generation_kwargs(*, speed: Any = 1.0, iterations: Any = "", pitch: Any = 1.0,
+                      energy: Any = 1.0, pauses: Any = 1.0,
+                      speaker: Any = "") -> dict[str, Any]:
     """The Generate row as :meth:`AudioTTSEngine.generate` keyword arguments (ValueError on
-    a box that is not a number); the speed is kept between :data:`MIN_SPEED` and
-    :data:`MAX_SPEED`, an empty iterations box means the model's own count."""
-    rate = min(MAX_SPEED, max(MIN_SPEED, float(speed if speed not in (None, "") else 1.0)))
+    a box that is not a number); the speed, the pitch and the energy are kept between
+    :data:`MIN_SPEED` and :data:`MAX_SPEED`, the pause scale is kept at or above 0, an
+    empty iterations box means the model's own count and an empty speaker box means the
+    checkpoint's first voice (2.30)."""
+
+    def _rate(value: Any) -> float:
+        return min(MAX_SPEED, max(MIN_SPEED, float(value if value not in (None, "") else 1.0)))
+
     text = str(iterations if iterations is not None else "").strip()
-    return {"speed": rate, "iterations": max(1, int(text)) if text else None}
+    pause = float(pauses if pauses not in (None, "") else 1.0)
+    who = str(speaker if speaker is not None else "").strip()
+    return {"speed": _rate(speed), "iterations": max(1, int(text)) if text else None,
+            "pitch": _rate(pitch), "energy": _rate(energy), "pauses": max(0.0, pause),
+            "speaker": who or None}
 
 
 def summary_text(summary: dict | None) -> str:
@@ -258,6 +306,12 @@ def quality_text(result: dict) -> str:
         parts.append(tr("LSD {lsd:.1f} dB", lsd=float(result["audio_lsd_db"])))
         parts.append(tr("SNR inf dB") if snr == float("inf")
                      else tr("SNR {snr:.1f} dB", snr=float(snr or 0.0)))
+    # 2.30: the pitch beside the timbre
+    if result.get("audio_f0_rmse_semitones") is not None:
+        parts.append(tr("F0 error {semitones:.1f} st",
+                        semitones=float(result["audio_f0_rmse_semitones"])))
+    if result.get("audio_vuv_error") is not None:
+        parts.append(tr("V/UV {pct:.0f}%", pct=100.0 * float(result["audio_vuv_error"])))
     return " · ".join(parts)
 
 

@@ -129,7 +129,7 @@ _metrics: dict[str, Any] = {
 }
 
 
-def _metric(name: str, amount: int = 1, key: str | None = None) -> None:
+def _metric(name: str, amount: float = 1, key: str | None = None) -> None:
     with _metrics_lock:
         if key is None:
             _metrics[name] = _metrics.get(name, 0) + amount
@@ -145,6 +145,7 @@ def render_metrics() -> str:
         tokens = _metrics.get("tokens_generated_total", 0)
         errors = _metrics.get("errors_total", 0)
         inflight = _metrics.get("inflight", 0)
+        audio_seconds = _metrics.get("audio_seconds_generated_total", 0)
     lines = [
         "# HELP auralite_uptime_seconds Seconds since the server started.",
         "# TYPE auralite_uptime_seconds gauge",
@@ -167,6 +168,9 @@ def render_metrics() -> str:
         "# HELP auralite_model_loaded 1 when a model engine is loaded.",
         "# TYPE auralite_model_loaded gauge",
         f"auralite_model_loaded {1 if _engine is not None else 0}",
+        "# HELP auralite_audio_seconds_generated_total Seconds of speech synthesized (2.30).",
+        "# TYPE auralite_audio_seconds_generated_total counter",
+        f"auralite_audio_seconds_generated_total {audio_seconds}",
     ]
     return "\n".join(lines) + "\n"
 
@@ -697,6 +701,99 @@ def list_models() -> dict[str, Any]:
         {"id": "auralite-embed", "object": "model", "created": 1760000000,
          "owned_by": "auralite", "permission": []},
     ]}
+
+
+# ---------------------------------------------------------------------------
+# Speech (2.30): OpenAI's /v1/audio/speech
+# ---------------------------------------------------------------------------
+_audio_engine: Any = None
+_audio_error: str = ""
+
+
+def get_audio_engine() -> Any:
+    """The text-to-speech engine of ``AURALITE_AUDIO_MODEL`` (2.30), loaded once.
+
+    The path is an AuraLite audio checkpoint (``auralite audio-train``). The engine
+    stays ``None`` when the server runs without a voice - the endpoint answers 404
+    with the variable it wants - and a checkpoint that fails to load leaves its
+    error in :data:`_audio_error` for a 500 that names it.
+    """
+    global _audio_engine, _audio_error
+    if _audio_engine is None and not _audio_error:
+        path = os.environ.get("AURALITE_AUDIO_MODEL", "")
+        if path:
+            try:
+                from auralite.audio_engine import AudioTTSEngine
+                voice = AudioTTSEngine()
+                voice.load_model(path)
+                if os.environ.get("AURALITE_CPU_INT8", "") == "1":
+                    voice.quantize_int8()    # the text model's switch, for a voice too
+                _audio_engine = voice
+            except Exception as err:                # a broken checkpoint is a 500, not a crash
+                _audio_error = str(err)
+    return _audio_engine
+
+
+class SpeechRequest(BaseModel):
+    model: str = "auralite-tts"
+    input: str
+    voice: str = "auralite"          # one voice per checkpoint; accepted for compatibility
+    response_format: str = "wav"     # "wav" (RIFF) or "pcm" (raw little-endian s16)
+    speed: float = 1.0
+
+
+@app.post("/v1/audio/speech", dependencies=[Depends(require_api_key)])
+def speech(req: SpeechRequest, request: Request) -> Response:
+    """Speak `input` as OpenAI's Audio API does: the audio bytes of the voice.
+
+    2.30: served by the audio checkpoint of ``AURALITE_AUDIO_MODEL``. `voice` is
+    accepted and ignored (a checkpoint is one voice), `speed` (0.25-4.0) is the
+    engine's speech-rate multiplier, and `response_format` is "wav" (a RIFF file,
+    the default) or "pcm" (raw little-endian 16-bit samples at the model's rate).
+    A `voice` that names one of a multi-speaker checkpoint's speakers selects it.
+    """
+    check_rate_limit(request)
+    text = str(req.input or "")
+    if not text.strip() or len(text) > 4096:
+        raise HTTPException(status_code=400, detail={"error": {
+            "message": "'input' must be a non-empty text of at most 4096 characters",
+            "type": "invalid_request_error", "param": "input",
+            "code": "invalid_value"}})
+    if req.response_format not in ("wav", "pcm"):
+        raise HTTPException(status_code=400, detail={"error": {
+            "message": f"Unsupported 'response_format' {req.response_format!r}: "
+                       f"AuraLite speaks 'wav' and 'pcm'",
+            "type": "invalid_request_error", "param": "response_format",
+            "code": "unsupported_parameter"}})
+    if not (0.25 <= float(req.speed) <= 4.0):
+        raise HTTPException(status_code=400, detail={"error": {
+            "message": "'speed' must be between 0.25 and 4.0",
+            "type": "invalid_request_error", "param": "speed",
+            "code": "invalid_value"}})
+    voice = get_audio_engine()
+    if voice is None:
+        if _audio_error:
+            raise HTTPException(status_code=500, detail={"error": {
+                "message": f"the speech model failed to load: {_audio_error}",
+                "type": "server_error"}})
+        raise HTTPException(status_code=404, detail={"error": {
+            "message": "no speech model: set AURALITE_AUDIO_MODEL to an audio "
+                       "checkpoint (auralite audio-train)",
+            "type": "invalid_request_error"}})
+    with _Busy():
+        speakers = [str(s) for s in (getattr(voice, 'config', {}).get('speakers') or [])]
+        who = req.voice if (speakers and req.voice in speakers) else None
+        wav = voice.generate(text, speed=float(req.speed), speaker=who)
+    rate = int(voice.config["sample_rate"])
+    _metric("audio_seconds_generated_total", wav.numel() / max(1, rate))
+    if req.response_format == "pcm":
+        pcm = (wav.detach().cpu().clamp(-1.0, 1.0).numpy() * 32767.0).astype("<i2")
+        return Response(content=pcm.tobytes(), media_type="audio/pcm")
+    import io
+    from auralite.audio_dsp import write_wav
+    buf = io.BytesIO()
+    write_wav(buf, wav, rate)
+    return Response(content=buf.getvalue(), media_type="audio/wav")
 
 
 # ---------------------------------------------------------------------------

@@ -182,8 +182,10 @@ def test_clip_cache_returns_the_same_clips(tmp_path, monkeypatch):
     first = AudioClipDataset(pairs, vocab, cfg)
     second = AudioClipDataset(pairs, vocab, cfg)
     assert first.cache_hits == 0 and second.cache_hits == len(pairs)
-    for (a_tokens, a_mel), (b_tokens, b_mel) in zip(first.items, second.items, strict=True):
+    for (a_tokens, a_mel, a_pros, a_speaker), (b_tokens, b_mel, b_pros, b_speaker) in zip(
+            first.items, second.items, strict=True):
         assert torch.equal(a_tokens, b_tokens) and torch.equal(a_mel, b_mel)
+        assert torch.equal(a_pros, b_pros) and torch.equal(a_speaker, b_speaker)
 
 
 def test_clip_cache_is_keyed_by_the_settings(tmp_path, monkeypatch):
@@ -266,7 +268,7 @@ def test_loss_weights_are_settings(tmp_path):
 
 def test_checkpoint_version_two_keeps_the_text_form_and_history(tmp_path):
     engine, _, _, model = _trained(tmp_path, phone_style="lower_strip_accent", max_phones=64)
-    assert CHECKPOINT_VERSION == 2
+    assert CHECKPOINT_VERSION == 3                   # 2.30: the vocoder travels in v3
     again = AudioTTSEngine()
     again.load_model(str(model))
     assert again.vocab is not None

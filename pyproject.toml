@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auralite-ai"
-version = "2.29.2"
+version = "2.30.0"
 description = "Train, fine-tune and run language models on your own PC: native engine, QLoRA, GGUF and Hugging Face export, a desktop app (AuraLite Studio) and an OpenAI-compatible server"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -115,8 +115,11 @@ data = ["datasets>=2.18", "pyarrow>=14", "zstandard>=0.22", "tokenizers>=0.15"]
 # bring a Visual C++ runtime (msvcp140 14.29 / 14.39) that PyTorch 2.9+ cannot load on
 # Windows once Qt has loaded it - and 6.9.3 is the last Qt for processors without SSE4.2.
 studio = ["PySide6-Essentials>=6.9.3"]
+# 2.30: FLAC / Ogg / MP3 clips in the audio engine (libsndfile wheels, no system packages);
+# WAV needs nothing, as ever.
+audio = ["soundfile>=0.12"]
 # No `timeouts` extra: tests have no time limit (the former `timeout = 900` is gone).
-dev = ["auralite-ai[test,lint,full,serve,rag,data,studio]"]
+dev = ["auralite-ai[test,lint,full,serve,rag,data,studio,audio]"]
 
 [tool.setuptools.packages.find]
 # 2.7.0: one import package. The flat layout installed 16 top-level names
