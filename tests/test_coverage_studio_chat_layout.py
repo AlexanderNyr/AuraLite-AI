@@ -1,10 +1,17 @@
 """Chat tab splitter sizing and stop delegation helpers."""
 from __future__ import annotations
 
-from types import SimpleNamespace
+import os
 import time
+from types import SimpleNamespace
 
-from auralite.studio.qt.tab_chat import ChatTab
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from tests._integration import require  # noqa: E402
+
+require("PySide6.QtCore")
+
+from auralite.studio.qt.tab_chat import ChatTab  # noqa: E402
 
 
 def test_fit_extras_uses_half_space_when_section_open_and_minimum_when_closed():
@@ -19,10 +26,10 @@ def test_fit_extras_uses_half_space_when_section_open_and_minimum_when_closed():
         )
 
     closed = page(False)
-    ChatTab._fit_extras(closed)
+    ChatTab._fit_extras(closed)  # type: ignore[arg-type]
     assert closed._fit_pending is False and sizes[-1] == [176, 24]
     opened = page(True)
-    ChatTab._fit_extras(opened)
+    ChatTab._fit_extras(opened)  # type: ignore[arg-type]
     assert opened._fit_pending is False and sizes[-1] == [100, 100]
 
 
@@ -30,7 +37,7 @@ def test_stop_signals_active_job_and_agent():
     stopped = []
     event = SimpleNamespace(set=lambda: stopped.append("job"))
     agent = SimpleNamespace(stop=lambda: stopped.append("agent"))
-    ChatTab.stop(SimpleNamespace(job=SimpleNamespace(stop_event=event), agent=agent))
+    ChatTab.stop(SimpleNamespace(job=SimpleNamespace(stop_event=event), agent=agent))  # type: ignore[arg-type]
     assert stopped == ["job", "agent"]
 
 
@@ -80,7 +87,7 @@ def test_send_agent_work_stops_on_first_piece_and_always_cleans_up(monkeypatch):
         _progress=lambda *_args: None, _done=lambda *_args: None,
         _failed=lambda *_args: None, timer=SimpleNamespace(start=lambda: None),
     )
-    ChatTab.send(page)
+    ChatTab.send(page)  # type: ignore[arg-type]
     assert events == ["cleanup"]
 
 
@@ -95,5 +102,5 @@ def test_done_drops_agent_sandbox_when_agent_mode_is_off():
         render=lambda: None, _started=time.time(), _pieces=0,
         speed=SimpleNamespace(setText=lambda _text: None), _update_buttons=lambda: None,
     )
-    ChatTab._done(page, None)
+    ChatTab._done(page, None)  # type: ignore[arg-type]
     assert dropped == [True]

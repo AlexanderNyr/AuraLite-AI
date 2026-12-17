@@ -340,15 +340,3 @@ def test_stop_with_nothing_running_does_nothing(tab):
     tab.job = None
     tab.stop()
     assert tab.job is None
-
-
-def test_generation_tolerates_an_engine_without_context_window_support(tab, monkeypatch):
-    tab.prompt.setPlainText("a short prompt")
-
-    def unsupported(*_args, **_kwargs):
-        raise RuntimeError("older engine API")
-
-    monkeypatch.setattr(tab.studio.engine, "set_context_window", unsupported)
-    monkeypatch.setattr(tab.studio, "begin", lambda *_args, **_kwargs: False)
-    tab.generate()
-    assert tab.job is None

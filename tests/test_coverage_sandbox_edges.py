@@ -29,10 +29,9 @@ def test_result_properties_and_output_formatting():
 
 
 def test_sandbox_configuration_context_and_cleanup_errors(monkeypatch, tmp_path):
-    owned = Sandbox(timeout="2", memory_limit_mb=3, file_limit_mb=4)
+    owned = Sandbox(timeout="2", memory_limit_mb=3, file_limit_mb=4)  # type: ignore[arg-type]
     assert owned.timeout == 2.0 and owned.memory_limit_mb == 3 and owned.file_limit_mb == 4
     assert owned.__enter__() is owned
-    cleanup = owned._workdir_obj.cleanup
     monkeypatch.setattr(owned._workdir_obj, "cleanup", lambda: (_ for _ in ()).throw(OSError("busy")))
     owned.cleanup()
     assert owned._workdir_obj is None
@@ -171,6 +170,7 @@ def test_preexec_resource_limits_and_windows_noop(monkeypatch, tmp_path):
     no_limits.timeout = 1
     no_limits.file_limit_mb = 1
     setup = no_limits._preexec()
+    assert setup is not None
     setup()
 
 
@@ -216,7 +216,7 @@ def test_run_command_timeout_and_output_capture(monkeypatch, tmp_path):
         def communicate(self, timeout=None):
             self.communicate_calls += 1
             if self.communicate_calls == 1:
-                raise subprocess.TimeoutExpired("cmd", timeout)
+                raise subprocess.TimeoutExpired("cmd", timeout)  # type: ignore[arg-type]
             return "o" * 100, "err"
 
     proc = FakeProcess()

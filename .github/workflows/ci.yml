@@ -145,6 +145,9 @@ jobs:
     env:
       # 2.21: the Studio's Qt code is measured too, drawn offscreen (as in the studio job)
       QT_QPA_PLATFORM: offscreen
+      # the tiny gguf model the gguf suites need — without it they skip and
+      # their lines can never reach the 100 % gate (as in the integrations job)
+      AURALITE_TEST_GGUF: ${{ github.workspace }}/.gguf/stories260K.gguf
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -160,9 +163,11 @@ jobs:
       - name: Install
         # 2.21: with the studio extra. Without PySide6 the Studio's Qt modules (3,600
         # statements in 2.20.0) counted as 0 % and took the total under the gate (78.4 %).
+        # safetensors too: tests/test_coverage_safe_io_edges.py runs here (not in the
+        # optional-deps job) and its lines count toward the 100 % gate.
         run: |
           python -m pip install --upgrade pip
-          pip install -e '.[test,studio]' --extra-index-url https://download.pytorch.org/whl/cpu
+          pip install -e '.[test,studio,safetensors]' --extra-index-url https://download.pytorch.org/whl/cpu
       - name: Ensure tkinter is importable
         # The GUI suite drives real tkinter objects (mocked widgets, real
         # messagebox/filedialog modules), so a CPython build without _tkinter
@@ -175,6 +180,14 @@ jobs:
           # fallback for images that only ship another Tk (Ubuntu 26.04+).
           sudo apt-get install -y -qq libtk8.6 libtcl8.6 || sudo apt-get install -y -qq python3-tk
           python -c "import tkinter; print('tkinter', tkinter.TkVersion)"
+      - name: Download stories260K.gguf (1.2 MB, ggml-org/models)
+        # Same file as the integrations job: the gguf suites skip without it
+        # and their covered lines would be missing from the gate's count.
+        run: |
+          mkdir -p .gguf
+          test -s "$AURALITE_TEST_GGUF" || curl -fsSL --retry 3 -o "$AURALITE_TEST_GGUF" \
+            https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
+          ls -l "$AURALITE_TEST_GGUF"
       - name: Coverage run
         run: |
           # The threshold makes coverage regressions fail the job. 2.7.0:

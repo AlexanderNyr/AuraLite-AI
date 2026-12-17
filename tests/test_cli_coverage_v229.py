@@ -826,7 +826,7 @@ def test_image_train_resume_summarises_the_augmentation(home, tmp_path, capsys,
                               ("diffaug", "DiffAugment")):
         summary = {"steps": 3, "seconds": 1.5, "augment": augment, "augment_p": 0.3}
 
-        def train(self, data, params, **kwargs):
+        def train(self, data, params, summary=summary, **kwargs):
             self.last_train_summary = dict(summary)
             return dict(summary)
 
@@ -1072,11 +1072,12 @@ def test_tokenizer_train_keeps_merges_when_the_first_ctrl_c_stops_it(home, files
                                                                     capsys,
                                                                     monkeypatch):
     from auralite.engine import tokenizer_io
-    calls = {"handler": None}
+    calls: dict = {"handler": None}
 
     def fake_train(text, **kwargs):
         handler = signal.getsignal(signal.SIGINT)
         calls["handler"] = handler
+        assert callable(handler)
         handler(signal.SIGINT, None)              # the first ^C: keep the merges
         handler(signal.SIGINT, None)              # the second: abort
 
