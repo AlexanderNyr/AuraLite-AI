@@ -746,11 +746,13 @@ class SpeechRequest(BaseModel):
 def speech(req: SpeechRequest, request: Request) -> Response:
     """Speak `input` as OpenAI's Audio API does: the audio bytes of the voice.
 
-    2.30: served by the audio checkpoint of ``AURALITE_AUDIO_MODEL``. `voice` is
-    accepted and ignored (a checkpoint is one voice), `speed` (0.25-4.0) is the
-    engine's speech-rate multiplier, and `response_format` is "wav" (a RIFF file,
-    the default) or "pcm" (raw little-endian 16-bit samples at the model's rate).
-    A `voice` that names one of a multi-speaker checkpoint's speakers selects it.
+    2.30: served by the audio checkpoint of ``AURALITE_AUDIO_MODEL``. For a
+    one-voice checkpoint `voice` is accepted and ignored for compatibility;
+    `speed` (0.25-4.0) is the engine's speech-rate multiplier, and
+    `response_format` is "wav" (a RIFF file, the default) or "pcm" (raw
+    little-endian 16-bit samples at the model's rate). A `voice` that names one
+    of a multi-speaker checkpoint's speakers selects it; an unknown explicit
+    name is rejected instead of silently speaking with speaker zero.
     """
     check_rate_limit(request)
     text = str(req.input or "")
@@ -782,6 +784,12 @@ def speech(req: SpeechRequest, request: Request) -> Response:
             "type": "invalid_request_error"}})
     with _Busy():
         speakers = [str(s) for s in (getattr(voice, 'config', {}).get('speakers') or [])]
+        voice_was_provided = "voice" in getattr(req, "model_fields_set", set())
+        if len(speakers) > 1 and voice_was_provided and req.voice not in speakers:
+            raise HTTPException(status_code=400, detail={"error": {
+                "message": f"Unknown voice {req.voice!r}; available voices: {', '.join(speakers)}",
+                "type": "invalid_request_error", "param": "voice",
+                "code": "invalid_value"}})
         who = req.voice if (speakers and req.voice in speakers) else None
         wav = voice.generate(text, speed=float(req.speed), speaker=who)
     rate = int(voice.config["sample_rate"])

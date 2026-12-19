@@ -877,7 +877,9 @@ def test_ci_coverage_measures_the_studios_qt_code():
     job = _workflow("ci.yml")["jobs"]["coverage"]
     assert job["env"]["QT_QPA_PLATFORM"] == "offscreen"
     runs = _runs(job)
-    assert "'.[test,studio]'" in runs and "libxkbcommon0" in runs
+    # The coverage job also needs safetensors; assert the actual extras rather
+    # than a stale prefix which cannot match the install command.
+    assert "'.[test,studio,safetensors]'" in runs and "libxkbcommon0" in runs
     assert "--cov-fail-under=100" in runs
 
 

@@ -26,14 +26,16 @@ from auralite.quantization import (  # noqa: E402
 
 
 class TestQuantConfigExtraValidation:
-    def test_calibration_text_not_required_when_sample_count_is_zero(self):
+    def test_calibration_sample_count_must_be_positive(self):
         config = QuantConfig(
             method=QuantMethod.STATIC,
             bits=BitWidth.INT8,
-            calibration_text="",
+            calibration_text="calibration text",
             calibration_samples=0,
         )
-        assert config.validate() == []
+        assert any("calibration_samples >= 1" in error for error in config.validate())
+        config.calibration_samples = -2
+        assert any("calibration_samples >= 1" in error for error in config.validate())
 
     @pytest.mark.parametrize("field", ["gptq_block_size", "gptq_group_size"])
     def test_gptq_size_fields_must_be_positive(self, field):

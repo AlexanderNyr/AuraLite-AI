@@ -36,6 +36,45 @@ import torch.nn as nn
 
 logger = logging.getLogger("auralite.export")
 
+
+def _install_torchscript_compatibility():
+    """Restore torch.jit aliases removed from PyTorch 2.16's namespace.
+
+    The implementations still ship in torch's own submodules.  Keeping the
+    aliases here lets both AuraLite and callers using ``torch.jit.load`` use
+    the deprecated format while it is available, without hiding a genuinely
+    missing implementation.
+    """
+    exports = {
+        "trace": "torch.jit._trace",
+        "script": "torch.jit._script",
+        "load": "torch.jit._serialization",
+        "save": "torch.jit._serialization",
+        "optimize_for_inference": "torch.jit._freeze",
+        "freeze": "torch.jit._freeze",
+    }
+    for name, module_name in exports.items():
+        if hasattr(torch.jit, name):
+            continue
+        try:
+            value = getattr(importlib.import_module(module_name), name)
+        except (ImportError, AttributeError):
+            continue
+        setattr(torch.jit, name, value)
+
+
+_install_torchscript_compatibility()
+
+
+def _jit_api(name: str):
+    value = getattr(torch.jit, name, None)
+    if value is None:
+        raise ImportError(
+            f"TorchScript export requires torch.jit.{name}, which this PyTorch "
+            "build does not provide. Use export_pt2() (torch.export) instead.")
+    return value
+
+
 __all__ = ["ModelExporter", "ONNX_EXPORTERS", "PT2_METADATA_FILE", "load_pt2"]
 
 #: Name of the JSON metadata file stored inside every ``.pt2`` archive.
@@ -338,14 +377,16 @@ class ModelExporter:
         self.model.to(self.device)
         example_input = example_input.to(self.device)
 
+        if method not in ("trace", "script"):
+            raise ValueError(f"Unknown TorchScript method {method!r}; use 'trace' or 'script'.")
         if method == "trace":
             with _quiet_legacy_tracing(), torch.no_grad():
-                scripted = torch.jit.trace(self.model, example_input)
+                scripted = _jit_api("trace")(self.model, example_input)
         else:
-            scripted = torch.jit.script(self.model)
+            scripted = _jit_api("script")(self.model)
 
         if optimize:
-            scripted = torch.jit.optimize_for_inference(scripted)
+            scripted = _jit_api("optimize_for_inference")(scripted)
 
         scripted.save(path)
         logger.info(f"[AuraLite-Export] TorchScript model saved to {path}")

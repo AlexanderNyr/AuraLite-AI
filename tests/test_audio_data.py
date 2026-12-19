@@ -170,7 +170,7 @@ def test_the_band_axis_says_what_a_shift_is_worth():
     axis = _mel_band_hz(22050, 80, 0.0, 11025.0)
     assert len(axis) == 80 and axis[0] == pytest.approx(0.0, abs=1.0)
     assert axis[-1] == pytest.approx(11025.0, rel=0.01)
-    assert all(a < b for a, b in zip(axis, axis[1:]))
+    assert all(a < b for a, b in zip(axis, axis[1:], strict=False))
 
 
 # ---- the dataset, the cache and a run ----

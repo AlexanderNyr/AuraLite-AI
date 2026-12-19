@@ -93,6 +93,29 @@ class TestSpeech:
                         json={"input": "hello", "voice": "default"})
         assert r.status_code == 200
 
+    def test_unknown_multi_speaker_voice_is_not_silently_defaulted(self, client, monkeypatch):
+        class MultiVoice:
+            config = {"speakers": ["alice", "bob"], "sample_rate": RATE}
+
+            def __init__(self):
+                self.calls = []
+
+            def generate(self, text, speed=1.0, speaker=None):
+                self.calls.append(speaker)
+                return torch.linspace(-0.1, 0.1, 80)
+
+        voice = MultiVoice()
+        monkeypatch.setattr(srv, "_audio_engine", voice)
+        response = client.post("/v1/audio/speech",
+                               json={"input": "hello", "voice": "carol"})
+        assert response.status_code == 400
+        assert response.json()["error"]["param"] == "voice"
+        assert voice.calls == []
+        response = client.post("/v1/audio/speech",
+                               json={"input": "hello", "voice": "bob"})
+        assert response.status_code == 200
+        assert voice.calls == ["bob"]
+
     def test_bad_requests_are_refused_like_openai(self, client):
         for body, param in (({"input": ""}, "input"),
                             ({"input": "x" * 5000}, "input"),

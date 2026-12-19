@@ -231,16 +231,22 @@ def dynamic_int8(model: nn.Module, backend: str | None = None) -> nn.Module:
     requested = backend if backend is not None else os.environ.get("AURALITE_QUANT_BACKEND", "")
     chosen = resolve_backend(backend)
     if chosen == "torchao":
-        return _torchao_dynamic_int8(model)
+        result = _torchao_dynamic_int8(model)
+        result._auralite_quant_backend = "torchao"
+        return result
     try:
-        return _torch_ao_dynamic_int8(model)
+        result = _torch_ao_dynamic_int8(model)
+        result._auralite_quant_backend = "torch.ao"
+        return result
     except Exception as err:  # noqa: BLE001 - re-raised unless the fallback applies
         is_auto = (requested or "").strip().lower() in ("", "auto", "default")
         if not (is_auto and torchao_available()):
             raise
         logger.warning("torch.ao dynamic INT8 failed (%s: %s); falling back to torchao",
                        type(err).__name__, err)
-        return _torchao_dynamic_int8(model)
+        result = _torchao_dynamic_int8(model)
+        result._auralite_quant_backend = "torchao"
+        return result
 
 
 def describe_backends() -> dict:

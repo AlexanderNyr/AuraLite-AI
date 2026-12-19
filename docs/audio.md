@@ -448,8 +448,9 @@ A trained voice does not stop at the Audio tab:
   speaks through `POST /v1/audio/speech` exactly as OpenAI's Audio API does: the request
   `{model, input, voice, speed, response_format}` answers with the WAV bytes (`"wav"`,
   the default) or raw little-endian 16-bit samples (`"pcm"`) at the model's rate.
-  `voice` is accepted and ignored (a checkpoint is one voice), `speed` runs 0.25–4.0,
-  and the usual auth, rate limits and queue apply. `AURALITE_CPU_INT8=1` quantizes the
+  For a one-voice checkpoint `voice` is accepted and ignored; for a multi-speaker
+  checkpoint it selects a named speaker and an unknown explicit name gets HTTP 400.
+  `speed` runs 0.25–4.0, and the usual auth, rate limits and queue apply. `AURALITE_CPU_INT8=1` quantizes the
   voice at load.
 * **`.pt2` export.** `auralite export --model tiny_voice.pt --format pt2` writes the mel
   model as a `torch.export` program (`tokens → mel`, dynamic batch and length) with its

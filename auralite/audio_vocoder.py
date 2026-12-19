@@ -194,7 +194,7 @@ def train_vocoder(model: NeuralVocoder, pairs: Sequence[tuple[str, ...]], cfg: d
     order = [p[0] for p in pairs]           # the clip paths (the text is unused)
     losses: list[float] = []
     stopped = False
-    t0, last = time.time(), 0.0
+    last = 0.0
     done_total = epochs * max(1, math.ceil(len(order) / batch_size))
     step = 0
     for _epoch in range(epochs):

@@ -15,7 +15,7 @@ be quantized with their own tooling.
 |---|---|---|---|---|
 | Dynamic INT8 | `dynamic` | `int8` | no | Weights stored int8/`PackedLinear` with per-channel scales; activations quantized on the fly. The default. |
 | Static INT8 | `static` | `int8` | yes | Calibration pass picks activation ranges; closest to what `torch.ao` eager quantization does. |
-| QAT | `qat` | `int8` (also `int4`) | yes | Fake-quantize (STE) layers you then fine-tune; best quality/lowest bit counts, most work. |
+| QAT | `qat` | `int8` | yes | Registered fake-quantize (STE) layers you then fine-tune; calibration and enabled state travel with the checkpoint. This is a training representation, not an INT8 packed-weight file. |
 | GPTQ | `gptq` | `int2`, `int3`, `int4`, `int8` | yes | Layer-wise Hessian (inverse-Hessian) rounding, error-compensating; the strongest post-training option at low bits. |
 | AWQ | `awq` | `int4`, `int8` | yes | Activation-aware scaling: protects the weight channels that matter for the calibration activations. The search tries the balances of `awq_grid_alphas` and, since 2.25, `awq_alpha` with them. |
 | HQQ | `hqq` | `int2`…`int8` | no | Half-Quadratic Quantization — calibration-free low-bit path. |
@@ -37,8 +37,9 @@ PyTorch deprecated `torch.ao.quantization` in favour of
 - `=torchao` forces torchao: INT8 **weight-only** (`Int8WeightOnlyConfig`,
   activations stay float). Tested in CI against torchao 0.18.
 
-Static INT8 and QAT still need `torch.ao` (a torchao/pt2e port is planned);
-without it they fail with an explanation instead of a bare `ImportError`.
+Static INT8 still needs `torch.ao` (a torchao/pt2e port is planned); without it
+it fails with an explanation instead of a bare `ImportError`. QAT uses AuraLite's
+registered `FakeQuantize` modules and keeps their state during training and save/load.
 
 ## Using it
 
@@ -64,6 +65,31 @@ calls: pick method/bits, point at calibration text when the method needs it (the
 training data or a file; a dialogs file gives the words of its turns), optionally
 fine-tune a QAT model, then read the benchmark table (size, compression ratio,
 tokens/s, perplexity) side by side, save the result or go back to the original.
+
+### Quantized checkpoints
+
+`save_quantized_model()` stores the architecture, backend and quantized module
+metadata as well as the state dict. `load_model()` reconstructs that module tree
+before strict loading, so dynamic torch.ao/torchao, static INT8, GPTQ/AWQ/HQQ,
+QAT and half-precision checkpoints round-trip through inference. FP16/BF16/FP8
+parameters keep their saved dtype rather than being silently converted to FP32.
+INT3 uses a continuous 3-bit bitstream (with only the final byte padded); older
+AuraLite INT3 files using the legacy representation remain readable.
+
+Checkpoint v4 also records `tie_word_embeddings` explicitly. Pre-v4 quantized
+writers omitted it: the loader uses shared plain-tensor storage when that
+evidence survives (notably FP16/BF16), and otherwise keeps the safe untied
+constructor default. If quantization replaced the old shared head Parameter,
+the original flag cannot be reconstructed from that file; re-save it with a
+current version when tying must be preserved for later editing. Legacy QAT
+files without persistent fake-quantize state are rejected with a clear
+`ValueError`, never silently loaded as FP32; recreate them from the FP32 model
+with a version that supports QAT restore.
+
+Static, GPTQ, AWQ and QAT require at least one calibration sample, a non-empty
+calibration text and a sequence length of at least two. Empty calibration data
+or a failed calibration forward is reported as an error; it is never treated as
+a successful quantization with default observer values.
 
 ## What to actually expect
 

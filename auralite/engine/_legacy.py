@@ -456,6 +456,9 @@ class AuraLiteEngine(GenerationMixin, TrainerMixin, ContextWindowMixin,
         self.tokenizer   = None              # CharTokenizer | BPETokenizer | GGUFTokenizerProxy | HF tokenizer
         self.vocab_size  = 0
         self.params_used: dict = {}          # remember last training/load params
+        # The active quantization config is needed by save_quantized_model()
+        # when its optional config argument is omitted.
+        self._last_quant_config = None
         self._compiled_inference_model = None  # torch.compile for generation (v2.6.5)
         # 2.18.1: the Hugging Face model a native model was imported from
         # (its config and tokenizer settings, for export), or None
@@ -1771,6 +1774,12 @@ class AuraLiteEngine(GenerationMixin, TrainerMixin, ContextWindowMixin,
             "num_experts": getattr(self.model, 'num_experts', 4),
             "tie_word_embeddings": getattr(self.model, 'tie_word_embeddings', True),
             "use_qk_norm": getattr(self.model, 'use_qk_norm', False),
+            "depth_scaled_init": getattr(self.model, 'depth_scaled_init', True),
+            "truncated_init": getattr(self.model, 'truncated_init', True),
+            "init_std": getattr(self.model, 'init_std', 0.02),
+            "use_layer_scale": getattr(self.model, 'use_layer_scale', False),
+            "layer_scale_init": getattr(self.model, 'layer_scale_init', 1e-4),
+            "pad_id": getattr(self.model, 'pad_id', None),
             # 2.18.1: Hugging Face architecture fields, origin and 4-bit layers
             **self._v2181_entries(),
             # v2.6.2: chat template used at training time
@@ -1838,6 +1847,12 @@ class AuraLiteEngine(GenerationMixin, TrainerMixin, ContextWindowMixin,
             "num_experts": getattr(self.model, 'num_experts', 4),
             "tie_word_embeddings": getattr(self.model, 'tie_word_embeddings', True),
             "use_qk_norm": getattr(self.model, 'use_qk_norm', False),
+            "depth_scaled_init": getattr(self.model, 'depth_scaled_init', True),
+            "truncated_init": getattr(self.model, 'truncated_init', True),
+            "init_std": getattr(self.model, 'init_std', 0.02),
+            "use_layer_scale": getattr(self.model, 'use_layer_scale', False),
+            "layer_scale_init": getattr(self.model, 'layer_scale_init', 1e-4),
+            "pad_id": getattr(self.model, 'pad_id', None),
             **self._v2181_entries(),
             "chat_template": self.default_chat_template,
             "format": "auralite",
@@ -1971,6 +1986,7 @@ class AuraLiteEngine(GenerationMixin, TrainerMixin, ContextWindowMixin,
         self.gguf_path = None
         self.hf_path = None
         self._ddp_model = None
+        self._last_quant_config = None
         # 2.18: tensors mapped from the file, not read into a second copy
         checkpoint = self._read_checkpoint(path, allow_unsafe=allow_unsafe, mmap=True)
 
@@ -2000,6 +2016,28 @@ class AuraLiteEngine(GenerationMixin, TrainerMixin, ContextWindowMixin,
         # 4-bit (NF4) layers is built on the "meta" device and gets its
         # memory only for what it holds (no float copy of those weights).
         self.hf_source = checkpoint.get("hf_source") or None
+        quant_config = checkpoint.get("quant_config")
+        # Quantized writers before checkpoint v4 omitted tie_word_embeddings.
+        # The constructor default is False; the old generic checkpoint helper's
+        # True fallback made an untied model tied and changed its logits.  Plain
+        # shared tensors (notably FP16/BF16) still provide reliable evidence.
+        # A quantized head may no longer contain the original shared Parameter;
+        # in that case the old file cannot encode the flag, so stay untied rather
+        # than guessing.  New checkpoints always write the flag explicitly.
+        if (isinstance(quant_config, dict) and quant_config.get("method")
+                and "tie_word_embeddings" not in checkpoint):
+            state = checkpoint.get("model_state") or {}
+            embedding = state.get("embedding.weight")
+            head = state.get("head.weight")
+            tied = False
+            if type(embedding) is torch.Tensor and type(head) is torch.Tensor:
+                try:
+                    embedding_ptr = embedding.data_ptr()
+                    tied = embedding_ptr != 0 and embedding_ptr == head.data_ptr()
+                except (AttributeError, RuntimeError, ValueError):
+                    tied = False
+            checkpoint = dict(checkpoint)
+            checkpoint["tie_word_embeddings"] = tied
         model_kwargs = model_kwargs_from_checkpoint(checkpoint)
         quantization = checkpoint.get("quantization")
         if isinstance(quantization, dict) and quantization.get("method") == "nf4":
@@ -2030,15 +2068,42 @@ class AuraLiteEngine(GenerationMixin, TrainerMixin, ContextWindowMixin,
                 model.lora_config.update({key: lora_config[key] for key in
                                           ("base_vocab", "embedding_rows") if key in lora_config})
 
+        # Recreate quantized modules before loading their state.  A plain
+        # ModernTransformer cannot strict-load torch.ao packed params, torchao
+        # subclasses, PackedLinear buffers or QAT observers.
+        if isinstance(quant_config, dict) and quant_config.get("method"):
+            from auralite.quantization import (BitWidth, QuantConfig, QuantMethod,
+                                                restore_quantized_model)
+            self.model = restore_quantized_model(
+                self.model, quant_config, checkpoint["model_state"],
+                checkpoint.get("quant_metadata"))
+            config_keys = {
+                "symmetric", "per_channel", "gptq_block_size", "gptq_percdamp",
+                "gptq_group_size", "gptq_act_order", "awq_n_calibration", "awq_alpha",
+                "awq_clip_ratio", "qat_epochs", "qat_lr",
+            }
+            config_values = {key: quant_config[key] for key in config_keys if key in quant_config}
+            self._last_quant_config = QuantConfig(
+                method=QuantMethod(quant_config["method"]),
+                bits=BitWidth(quant_config["bits"]), **config_values)
+            self.model._auralite_quant_config = self._last_quant_config
+
         # Backward compatibility: drop RoPE cos/sin buffers from the checkpoint.
         # They are non-persistent since v2.6.1 (derived data, rebuilt on demand),
         # and older checkpoints may carry them at a different size after RoPE
         # auto-extension during generation — loading them verbatim would fail
         # with a state_dict size mismatch.
-        model_state = {
-            k: v for k, v in checkpoint["model_state"].items()
-            if not (k.endswith(".rope_cos") or k.endswith(".rope_sin"))
-        }
+        source_state = checkpoint["model_state"]
+        model_state = source_state.copy()
+        for key in list(model_state):
+            if key.endswith(".rope_cos") or key.endswith(".rope_sin"):
+                del model_state[key]
+        # OrderedDict.copy() does not carry PyTorch's private _metadata
+        # attribute.  Quantized Linear uses it to select the packed-state
+        # version, so preserve it explicitly when filtering derived buffers.
+        state_metadata = getattr(source_state, "_metadata", None)
+        if state_metadata is not None:
+            model_state._metadata = state_metadata
         self.model.load_state_dict(model_state)
         self.model.to(self.device)
         self.model.eval()
@@ -2083,13 +2148,17 @@ class AuraLiteEngine(GenerationMixin, TrainerMixin, ContextWindowMixin,
         env_flag = os.environ.get("AURALITE_CPU_INT8", "").strip().lower()
         want_int8 = cpu_quantize if cpu_quantize is not None else (
             env_flag in {"1", "true", "yes", "on"})
-        if want_int8 in (True, "int8", "1") or want_int8 == "True":
+        if (want_int8 in (True, "int8", "1") or want_int8 == "True") \
+                and not (isinstance(quant_config, dict) and quant_config.get("method")):
             if self.device.type != "cpu":
                 logger.info("cpu_quantize requested but device is %s — skipped",
                             self.device.type)
             else:
                 try:
-                    self.quantize_model("dynamic")
+                    _q_model, result = self.quantize_model("dynamic")
+                    if result.errors:
+                        logger.warning("CPU INT8 load-time quantization failed, "
+                                       "keeping fp32 model: %s", "; ".join(result.errors))
                 except Exception as e:
                     logger.warning("CPU INT8 load-time quantization failed, "
                                    "keeping fp32 model: %s", e)
@@ -2273,6 +2342,8 @@ class AuraLiteEngine(GenerationMixin, TrainerMixin, ContextWindowMixin,
 
         if not result.errors:
             self.model = q_model
+            self._last_quant_config = config
+            self.model._auralite_quant_config = config
             logger.info(f"[AuraLite] Quantization complete: {result.method} {result.bits} "
                         f"({result.original_size_mb:.2f} → {result.quantized_size_mb:.2f} MB, "
                         f"{result.compression_ratio:.2f}×)")
@@ -2297,6 +2368,8 @@ class AuraLiteEngine(GenerationMixin, TrainerMixin, ContextWindowMixin,
         if self.model is None:
             raise ValueError("No model to save!")
         from auralite.quantization import QuantizationEngine, QuantConfig
+        if config is None:
+            config = self._last_quant_config or getattr(self.model, "_auralite_quant_config", None)
         if config is None:
             config = QuantConfig()
         QuantizationEngine.save_quantized(

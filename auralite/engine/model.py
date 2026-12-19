@@ -759,6 +759,15 @@ def model_kwargs_from_checkpoint(checkpoint: dict) -> dict:
         num_experts=checkpoint.get("num_experts", 4),
         tie_word_embeddings=checkpoint.get("tie_word_embeddings", True),
         use_qk_norm=checkpoint.get("use_qk_norm", False),
+        # Initialization and LayerScale settings affect both the module tree
+        # and later fine-tuning, so quantized and regular checkpoints must not
+        # silently reset them to constructor defaults.
+        depth_scaled_init=checkpoint.get("depth_scaled_init", True),
+        truncated_init=checkpoint.get("truncated_init", True),
+        init_std=checkpoint.get("init_std", 0.02),
+        use_layer_scale=checkpoint.get("use_layer_scale", False),
+        layer_scale_init=checkpoint.get("layer_scale_init", 1e-4),
+        pad_id=checkpoint.get("pad_id", None),
     )
     for key, default in ARCH_DEFAULTS_2181.items():
         kwargs[key] = checkpoint.get(key, default)

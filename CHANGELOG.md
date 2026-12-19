@@ -71,8 +71,9 @@ folder, adaptable to new styles with LoRA.
   `AURALITE_AUDIO_MODEL=<voice.pt> auralite serve` answers OpenAI's Audio API: the
   request `{model, input, voice, speed, response_format}` comes back as WAV bytes (or
   raw s16le PCM) at the model's rate, with the server's auth, rate limits, queue and
-  `auralite_audio_seconds_generated_total` metric around it. `voice` is accepted and
-  ignored (a checkpoint is one voice), `speed` runs 0.25-4.0, and `AURALITE_CPU_INT8=1`
+  `auralite_audio_seconds_generated_total` metric around it. For one voice `voice` is
+  accepted and ignored; a multi-speaker checkpoint selects a named voice and rejects
+  an unknown explicit name. `speed` runs 0.25-4.0, and `AURALITE_CPU_INT8=1`
   quantizes the voice at load.
 - **Every voice run in the run library (`auralite runs`).** `audio-train` records its
   curve, settings and result like `auralite train` does (`method: tts`): the loss of
